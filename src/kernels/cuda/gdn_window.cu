@@ -1086,8 +1086,8 @@ void dec_gdn_rec_prepare(int max_rows, int max_hv) {
 #endif
 }
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
-    const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
-    if (n_tok < 1 || (n_tok > kDecMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
+    const bool wide_solo = (a.n_embd == 5120 || a.n_embd == 2048) && n_tok <= 32;
+    if (n_tok < 1 || (n_tok > kDecMaxT && !wide_solo) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
         mapped_heads(a) < 1) {
         basalt::log::error("basalt", "dec_gdn_rec: invalid arguments");
         std::exit(1);
@@ -1100,6 +1100,11 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     if (n_tok > 16 && a.n_embd == 5120) {
         constexpr size_t smem = sizeof(RecSmem<20, 32, true>);
         launch_pdl(rec_split_tree32_kernel<20>, grid, block, smem, s, a2, n_tok);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
+    } else if (n_tok > 16 && a.n_embd == 2048) {
+        constexpr size_t smem = sizeof(RecSmem<8, 32, true>);
+        launch_pdl(rec_split_tree32_kernel<8>, grid, block, smem, s, a2, n_tok);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
     } else {
@@ -1117,6 +1122,14 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
             attr_set = true;
         }
         launch_pdl(rec_tree32_kernel<20>, grid, block, smem, s, a, n_tok);
+    } else if (n_tok > 16 && a.n_embd == 2048) {
+        constexpr size_t smem = sizeof(RecSmem<8, 32>);
+        static bool attr_set8 = false;
+        if (!attr_set8) {
+            cudaFuncSetAttribute(rec_tree32_kernel<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+            attr_set8 = true;
+        }
+        launch_pdl(rec_tree32_kernel<8>, grid, block, smem, s, a, n_tok);
     } else {
         by_width<RecK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
     }
