@@ -133,6 +133,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         o.expert_profile_save_min = std::atof(args.next("--expert-profile-save-every"));
     else if (a == "--gpu-stages") o.gpu_stages = true;
     else if (a == "--mmap-experts") o.mmap_experts = true;
+    else if (a == "--kv-disk") o.kv_disk = args.next("--kv-disk");
     else if (a == "--shared-expert-arena") o.shared_expert_arena = args.next("--shared-expert-arena");
     else if (a == "--resident-cpu-experts") o.resident_cpu_experts = o.resident_cpu_explicit = true;
     else if (a == "--resident-experts") {

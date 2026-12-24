@@ -25,6 +25,8 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu);
 std::optional<int> prepare_input_options(Options& o);
 
 std::optional<int> validate_kv_streaming(const Options& o);
+const char* kv_disk_error(const Options& o, bool split_mode);
+std::optional<int> validate_kv_disk(const Options& o, bool split_mode);
 
 // Normalize the draft window options; returns whether serving uses one-token windows.
 bool normalize_speculation_options(Options& o);

@@ -16,10 +16,21 @@
 namespace basalt::platform {
 
 struct Completion {
-    uint64_t tag = 0;      ///< the caller's tag from `submit`
-    uint32_t bytes = 0;    ///< bytes transferred (short only at end of file)
+    uint64_t tag = 0;       ///< the caller's tag from `submit`
+    uint32_t bytes = 0;     ///< bytes transferred (short only at end of file)
     bool ok = false;
+    uint32_t os_error = 0;  ///< platform error code (GetLastError / NTSTATUS on Windows, errno on POSIX)
 };
+
+struct ReadRequest {
+    uint64_t offset = 0;
+    void* buffer = nullptr;
+    uint32_t length = 0;
+    uint64_t tag = 0;
+};
+
+/// Human-readable message for a platform error code stored in `Completion::os_error`.
+std::string os_error_text(uint32_t code);
 
 class DirectFile {
 public:
@@ -36,6 +47,15 @@ public:
     /// reads one at a time; Linux still prefers `O_DIRECT` when the file system supports it. The alignment contract
     /// does not change.
     bool open(const std::string& path, std::string& err, int workers = 0, bool mapped_elsewhere = false);
+    /// Creates or truncates a read-write backing file for aligned async reads (`submit`/`wait`) and aligned
+    /// synchronous positional I/O (`read_all`/`write_all`). Uses direct I/O when supported, falling back to buffered
+    /// I/O (`bypasses_cache() == false`) if the filesystem rejects it.  The file is marked sparse where the platform
+    /// supports it, so a high-offset write costs no allocated space until it is touched.
+    bool create_rw(const std::string& path, std::string& err, int workers = 0);
+    /// Like `create_rw`, but fails when `path` already exists: the caller then knows it did not create the file and
+    /// must never remove it on a later failure.  On Windows the file also carries FILE_FLAG_DELETE_ON_CLOSE, so the
+    /// OS removes it when the last handle closes - a killed engine leaves no scratch KV behind.
+    bool create_rw_exclusive(const std::string& path, std::string& err, int workers = 0);
     void close();
     bool is_open() const;
     /// Whether the open file is read around the file cache. False for `mapped_elsewhere` on Windows, or when Linux
@@ -47,6 +67,20 @@ public:
     /// Queue one read. Returns false (and sets `err`) if the request could not be queued; a queued request
     /// always produces exactly one completion.
     bool submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err);
+
+    /// Queue `count` reads in one batch (returns number accepted).
+    size_t submit_batch(const ReadRequest* reqs, size_t count, std::string& err);
+
+    /// Synchronously write `length` bytes at `offset`. `offset`, `length` and `buffer` must be multiples of
+    /// `alignment()` and `length > 0`. Fails if not opened via `create_rw`, unaligned, or on short/failed write.
+    bool write_all(uint64_t offset, const void* buffer, uint64_t length, std::string& err);
+
+    /// Synchronously read `length` bytes at `offset`. `offset`, `length` and `buffer` must be multiples of
+    /// `alignment()` and `length > 0`. Fails on short read / EOF or any OS error.
+    bool read_all(uint64_t offset, void* buffer, uint64_t length, std::string& err);
+
+    /// Resizes an open writable backing file (including an unlinked POSIX fd or Windows delete-on-close handle).
+    bool truncate(uint64_t bytes, std::string& err);
 
     /// Wait for up to `max` completions; returns how many were written to `out`. `timeout_ms` < 0 waits
     /// forever; 0 polls. A `wake()` shows up as one completion with tag `WAKE_TAG`.
@@ -62,6 +96,7 @@ public:
 
 private:
     bool finish_open(const std::string& path, std::string& err, int workers);
+    bool create_rw_body(const std::string& path, std::string& err, int workers, bool exclusive);
     struct Impl;
     Impl* impl_ = nullptr;
 };
