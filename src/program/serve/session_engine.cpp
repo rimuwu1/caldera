@@ -1372,6 +1372,25 @@ public:
         if (!rt_.sfx || first_window || ppl != nullptr) return;
         const int most = (int) std::min<int64_t>(max_window(), most_rows());
         if (most < 2) return;
+        const bool constrained = ppl != nullptr || (gguard && gguard->on());
+        if (req_sp.greedy && !constrained && runtime_.text_tokenizer.loaded() &&
+            most >= basalt::spec::SuffixDrafter::LONG_ORDER + 1) {
+            const int64_t left = max_new > 0 ? max_new - produced_n : (int64_t) most;
+            const int cap = (int) std::min<int64_t>(most, left) - 1;
+            if (cap >= basalt::spec::SuffixDrafter::LONG_ORDER) {
+                const int sk = rt_.sfx->propose_series(
+                    (size_t) std::max<int64_t>(0, produced_n), cap, sbuf_.data(),
+                    [this](int32_t id) { return runtime_.token_bytes(id); },
+                    [this](std::string_view s) { return runtime_.text_tokenizer.whole_id(s); },
+                    /*prompt_numbers=*/true);
+                if (sk >= basalt::spec::SuffixDrafter::LONG_ORDER && (n_draft_ == 0 || sbuf_[0] == drafts_[0])) {
+                    T = sk + 1;
+                    from_sfx = true;
+                    sfx_match = 0;
+                    return;
+                }
+            }
+        }
         const int k = rt_.sfx->propose(most - 1, sbuf_.data());
         sfx_match = rt_.sfx->last_match();
         const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
