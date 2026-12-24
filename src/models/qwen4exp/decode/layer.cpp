@@ -833,6 +833,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             return 0;
         }
         st.host_pinned = h;
+        st.host_pinned_bytes = bytes;
         g_kv_host_bytes += bytes;
         Cursor hc{d};
         if (st.kv_k8v5) {
@@ -907,6 +908,9 @@ void qsa_state_release(QsaState& st) {
     if (st.host_pinned != nullptr) {
         cudaFreeHost(st.host_pinned);
         st.host_pinned = nullptr;
+        if (g_kv_host_bytes >= st.host_pinned_bytes) g_kv_host_bytes -= st.host_pinned_bytes;
+        else g_kv_host_bytes = 0;
+        st.host_pinned_bytes = 0;
         st.host = basalt::kernels::KvHostPools{};
     }
 }

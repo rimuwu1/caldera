@@ -169,9 +169,11 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
 void KvDiskBacking::release() {
     if (initialized_.exchange(false, std::memory_order_acq_rel)) {
         stop_requested_.store(true, std::memory_order_release);
+        file_.wake();
         if (worker_.joinable()) worker_.join();
     } else if (worker_.joinable()) {
         stop_requested_.store(true, std::memory_order_release);
+        file_.wake();
         worker_.join();
     }
 
@@ -211,8 +213,7 @@ void KvDiskBacking::release() {
 void KvDiskBacking::publish_flushed(int layer, int64_t blocks) {
     layers_[(size_t) layer].flushed_blocks = blocks;
     if (h_flushed_blocks_ != nullptr) {
-        std::atomic_thread_fence(std::memory_order_release);
-        h_flushed_blocks_[layer] = blocks;
+        std::atomic_ref<int64_t>(h_flushed_blocks_[layer]).store(blocks, std::memory_order_release);
     }
 }
 

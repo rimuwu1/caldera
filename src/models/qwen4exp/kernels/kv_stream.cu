@@ -402,6 +402,46 @@ __device__ __forceinline__ unsigned long long disk_gtimer_ns() {
 #endif
 }
 
+__device__ __forceinline__ uint32_t disk_ld_sys_u32(const volatile uint32_t* p) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    return __hip_atomic_load(const_cast<uint32_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint64_t disk_ld_sys_u64(const volatile uint64_t* p) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    return __hip_atomic_load(const_cast<uint64_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ int64_t disk_ld_sys_i64(const volatile int64_t* p) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    return __hip_atomic_load(const_cast<int64_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ void disk_st_sys_u32(volatile uint32_t* p, uint32_t v) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    __hip_atomic_store(const_cast<uint32_t*>(p), v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    *p = v;
+#endif
+}
+
+__device__ __forceinline__ void disk_st_sys_u64(volatile uint64_t* p, uint64_t v) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    __hip_atomic_store(const_cast<uint64_t*>(p), v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    *p = v;
+#endif
+}
+
 __device__ __forceinline__ void copy_vec16(void* dst, const void* src, int bytes, int lane, int stride) {
     uint4* d = reinterpret_cast<uint4*>(dst);
     const uint4* s = reinterpret_cast<const uint4*>(src);
@@ -421,8 +461,8 @@ __global__ void disk_prepare_kernel(KvStreamMap m, KvDiskDev d, int layer) {
     if (s_placed == 0 && s_overflow == 0) return;
 
     if (threadIdx.x == 0) {
-        s_already_failed = d.doorbell->failed != 0 ? 1 : 0;
-        s_flushed = d.flushed_blocks != nullptr ? *d.flushed_blocks : 0;
+        s_already_failed = disk_ld_sys_u32(&d.doorbell->failed) != 0 ? 1 : 0;
+        s_flushed = d.flushed_blocks != nullptr ? disk_ld_sys_i64(d.flushed_blocks) : 0;
         s_disk_n = 0;
         s_ring_n = 0;
         s_invalid = 0;
@@ -431,9 +471,9 @@ __global__ void disk_prepare_kernel(KvStreamMap m, KvDiskDev d, int layer) {
 
     if (s_already_failed != 0) {
         if (threadIdx.x == 0) {
-            d.doorbell->active_seq = 0;
-            d.doorbell->miss_count = 0;
-            d.doorbell->ring_count = 0;
+            disk_st_sys_u64(&d.doorbell->active_seq, 0);
+            disk_st_sys_u32(&d.doorbell->miss_count, 0);
+            disk_st_sys_u32(&d.doorbell->ring_count, 0);
             __threadfence_system();
         }
         return;
@@ -441,10 +481,10 @@ __global__ void disk_prepare_kernel(KvStreamMap m, KvDiskDev d, int layer) {
 
     if (s_overflow != 0 || s_placed < 0 || s_placed > d.staging_blocks) {
         if (threadIdx.x == 0) {
-            d.doorbell->active_seq = 0;
-            d.doorbell->miss_count = 0;
-            d.doorbell->ring_count = 0;
-            d.doorbell->failed = 1;
+            disk_st_sys_u64(&d.doorbell->active_seq, 0);
+            disk_st_sys_u32(&d.doorbell->miss_count, 0);
+            disk_st_sys_u32(&d.doorbell->ring_count, 0);
+            disk_st_sys_u32(&d.doorbell->failed, 1);
             __threadfence_system();
         }
         return;
@@ -471,26 +511,26 @@ __global__ void disk_prepare_kernel(KvStreamMap m, KvDiskDev d, int layer) {
 
     if (threadIdx.x == 0) {
         if (s_invalid != 0) {
-            d.doorbell->active_seq = 0;
-            d.doorbell->miss_count = 0;
-            d.doorbell->ring_count = 0;
-            d.doorbell->failed = 1;
+            disk_st_sys_u64(&d.doorbell->active_seq, 0);
+            disk_st_sys_u32(&d.doorbell->miss_count, 0);
+            disk_st_sys_u32(&d.doorbell->ring_count, 0);
+            disk_st_sys_u32(&d.doorbell->failed, 1);
             __threadfence_system();
             return;
         }
-        d.doorbell->ring_count = (uint32_t) s_ring_n;
+        disk_st_sys_u32(&d.doorbell->ring_count, (uint32_t) s_ring_n);
         if (s_disk_n > 0) {
-            const uint64_t seq = d.doorbell->gpu_seq + 1;
-            d.doorbell->gpu_seq = seq;
-            d.doorbell->active_seq = seq;
-            d.doorbell->layer = (uint32_t) layer;
-            d.doorbell->miss_count = (uint32_t) s_disk_n;
+            const uint64_t seq = disk_ld_sys_u64(&d.doorbell->gpu_seq) + 1;
+            disk_st_sys_u64(&d.doorbell->gpu_seq, seq);
+            disk_st_sys_u64(&d.doorbell->active_seq, seq);
+            disk_st_sys_u32(&d.doorbell->layer, (uint32_t) layer);
+            disk_st_sys_u32(&d.doorbell->miss_count, (uint32_t) s_disk_n);
             __threadfence_system();
-            d.doorbell->req_seq = seq;
+            disk_st_sys_u64(&d.doorbell->req_seq, seq);
             __threadfence_system();
         } else {
-            d.doorbell->active_seq = 0;
-            d.doorbell->miss_count = 0;
+            disk_st_sys_u64(&d.doorbell->active_seq, 0);
+            disk_st_sys_u32(&d.doorbell->miss_count, 0);
             __threadfence_system();
         }
     }
@@ -499,7 +539,7 @@ __global__ void disk_prepare_kernel(KvStreamMap m, KvDiskDev d, int layer) {
 __global__ void disk_copy_ring_kernel(KvStreamMap m, QsaAttnPools slots, KvHostPools host, KvDiskDev d) {
     if (m.ctl[2] <= 0 || m.ctl[3] != 0) return;
     __shared__ int s_n_ring;
-    if (threadIdx.x == 0) s_n_ring = (d.doorbell->failed == 0) ? (int) d.doorbell->ring_count : 0;
+    if (threadIdx.x == 0) s_n_ring = (disk_ld_sys_u32(&d.doorbell->failed) == 0) ? (int) disk_ld_sys_u32(&d.doorbell->ring_count) : 0;
     __syncthreads();
     const int n_ring = s_n_ring;
     if (n_ring <= 0) return;
@@ -522,19 +562,19 @@ __global__ void disk_copy_ring_kernel(KvStreamMap m, QsaAttnPools slots, KvHostP
 __global__ void disk_wait_kernel(KvStreamMap m, KvDiskDoorbell* doorbell, unsigned long long* abort_word,
                                  unsigned long long timeout_ns) {
     if (m.ctl[2] <= 0 && m.ctl[3] == 0) return;
-    if (doorbell->failed != 0) {
+    if (disk_ld_sys_u32(&doorbell->failed) != 0) {
         if (abort_word != nullptr) {
             *abort_word = wait_abort_code_of(kWaitHostRelease, 1, __LINE__, 0);
             __threadfence_system();
         }
         return;
     }
-    const uint64_t target = doorbell->active_seq;
+    const uint64_t target = disk_ld_sys_u64(&doorbell->active_seq);
     if (target == 0) return;
 
     const unsigned long long t0 = disk_gtimer_ns();
-    while (doorbell->done_seq < target) {
-        if (doorbell->failed != 0) {
+    while (disk_ld_sys_u64(&doorbell->done_seq) < target) {
+        if (disk_ld_sys_u32(&doorbell->failed) != 0) {
             if (abort_word != nullptr) {
                 *abort_word = wait_abort_code_of(kWaitHostRelease, 1, __LINE__, 0);
                 __threadfence_system();
@@ -544,14 +584,14 @@ __global__ void disk_wait_kernel(KvStreamMap m, KvDiskDoorbell* doorbell, unsign
         const unsigned long long elapsed = disk_gtimer_ns() - t0;
         if (elapsed >= kWaitPollNs &&
             wait_give_up(abort_word, elapsed, timeout_ns, wait_abort_code_of(kWaitHostRelease, 0, __LINE__, 0))) {
-            doorbell->failed = 1;
+            disk_st_sys_u32(&doorbell->failed, 1);
             __threadfence_system();
             return;
         }
         __nanosleep(1000);
     }
     __threadfence_system();
-    if (doorbell->failed != 0 && abort_word != nullptr) {
+    if (disk_ld_sys_u32(&doorbell->failed) != 0 && abort_word != nullptr) {
         *abort_word = wait_abort_code_of(kWaitHostRelease, 2, __LINE__, 0);
         __threadfence_system();
     }
@@ -560,7 +600,7 @@ __global__ void disk_wait_kernel(KvStreamMap m, KvDiskDoorbell* doorbell, unsign
 __global__ void disk_copy_staging_kernel(KvStreamMap m, QsaAttnPools slots, KvDiskDev d) {
     if (m.ctl[2] <= 0 || m.ctl[3] != 0) return;
     __shared__ int s_n_disk;
-    if (threadIdx.x == 0) s_n_disk = (d.doorbell->failed == 0) ? (int) d.doorbell->miss_count : 0;
+    if (threadIdx.x == 0) s_n_disk = (disk_ld_sys_u32(&d.doorbell->failed) == 0) ? (int) disk_ld_sys_u32(&d.doorbell->miss_count) : 0;
     __syncthreads();
     const int n_disk = s_n_disk;
     if (n_disk <= 0) return;

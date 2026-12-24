@@ -290,7 +290,14 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     if (const auto code = cli::validate_kv_disk(o, split_mode)) return *code;
-    if (!o.kv_disk.empty()) o.conversation_cache_slots = 0;
+    if (!o.kv_disk.empty()) {
+        o.conversation_cache_slots = 0;
+        if (o.spec > basalt::kernels::kVerifySegMaxT) {
+            basalt::log::warn("basalt generate", "--kv-disk caps --spec at %d (staging/ring limit)",
+                              basalt::kernels::kVerifySegMaxT);
+            o.spec = basalt::kernels::kVerifySegMaxT;
+        }
+    }
     basalt::core::qsa_set_kv_resident(o.kv_resident);
     basalt::core::qsa_set_kv_disk_dir(o.kv_disk);
     struct KvDiskDirGuard {

@@ -1386,7 +1386,7 @@ public:
                 if (sk >= basalt::spec::SuffixDrafter::LONG_ORDER && (n_draft_ == 0 || sbuf_[0] == drafts_[0])) {
                     T = sk + 1;
                     from_sfx = true;
-                    sfx_match = 0;
+                    sfx_match = -1;
                     return;
                 }
             }
@@ -1697,6 +1697,9 @@ private:
     void drop_stale_reuse() override { rt_.conversations->drop_reuse_unless(&rt_.session()); }
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
     bool slot_leave() override { rt_.set_active(0); return true; }
+    void shift_media_offsets(int64_t delta) override {
+        for (auto& b : blocks_) b.at += delta;
+    }
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
     Flow prompt_end() override {
         rt_.session().admissions_follow(runtime_.admit_hold);

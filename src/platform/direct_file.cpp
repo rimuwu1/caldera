@@ -32,8 +32,16 @@ std::string os_error_text(uint32_t code) {
 #if defined(_WIN32)
     if (code == 0) return "error 0";
     char buf[256] = {};
-    const DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code,
-                                   MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), buf, (DWORD) sizeof(buf), nullptr);
+    DWORD n = 0;
+    if (code >= 0x80000000u) {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (ntdll != nullptr)
+            n = FormatMessageA(FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS, ntdll, code,
+                               MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), buf, (DWORD) sizeof(buf), nullptr);
+    }
+    if (n == 0)
+        n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code,
+                           MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), buf, (DWORD) sizeof(buf), nullptr);
     std::string msg = n ? std::string(buf, n) : ("error " + std::to_string(code));
     while (!msg.empty() && (msg.back() == '\r' || msg.back() == '\n' || msg.back() == ' ')) msg.pop_back();
     return msg + " (code " + std::to_string(code) + ")";
@@ -336,6 +344,7 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
 size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::string& err) {
     if (count == 0) return 0;
     if (!is_open()) { err = "DirectFile: not open"; return 0; }
+    if (reqs == nullptr) { err = "DirectFile: unaligned request"; return 0; }
     for (size_t i = 0; i < count; ++i) {
         if (!valid_request(reqs[i])) {
             err = "DirectFile: unaligned request";
