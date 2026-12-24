@@ -264,6 +264,67 @@ void unit_tests() {
         check(d.propose(4, out) == 4 && out[0] == 13 && out[1] == 14 && d.last_match() == 3,
               "ctor clamps max_match_ to clamped min_match_");
     }
+    {   // propose_series: constant layout + advancing integer, split-digit carry (digit_run), cycle-2, prompt_numbers
+        std::vector<std::string> vocab(200);
+        auto tok = [&](int32_t id, const std::string& s) { vocab[(size_t) id] = s; return id; };
+        for (int d = 0; d < 10; ++d) tok(d, std::to_string(d));
+        for (int v = 10; v < 50; ++v) tok(v, std::to_string(v));
+        tok(100, "row"); tok(101, "="); tok(102, ","); tok(103, "val"); tok(104, ";"); tok(105, "\n");
+        tok(106, "even"); tok(107, "odd"); tok(108, "id"); tok(109, ":");
+        auto bytes = [&](int32_t id) -> std::string_view {
+            return (id >= 0 && (size_t) id < vocab.size()) ? std::string_view(vocab[(size_t) id]) : std::string_view();
+        };
+        auto piece = [&](std::string_view s) -> int32_t {
+            for (size_t id = 0; id < vocab.size(); ++id)
+                if (!vocab[id].empty() && vocab[id] == s) return (int32_t) id;
+            return -1;
+        };
+
+        // 1) Whole-number advancing counter + repeating 2-cycle ("even"/"odd")
+        {
+            SuffixDrafter d;
+            const std::vector<int32_t> doc = {
+                100, 101, 10, 102, 103, 101, 106, 104, 105,
+                100, 101, 11, 102, 103, 101, 107, 104, 105,
+                100, 101, 12, 102, 103, 101, 106, 104, 105,
+                100, 101, 13, 102, 103, 101, 107, 104, 105,
+            };
+            d.append(doc.data(), doc.size());
+            int32_t out[18] = {};
+            const int k = d.propose_series(doc.size(), 18, out, bytes, piece, false);
+            check(k == 18 && out[2] == 14 && out[6] == 106 && out[11] == 15 && out[15] == 107,
+                  "propose_series advances counter and tracks 2-cycle");
+        }
+        // 2) Split-digit fixed-width counter with carry: 17, 18, 19 -> 20, 21
+        {
+            SuffixDrafter d;
+            const std::vector<int32_t> doc = {
+                108, 109, 1, 7, 102, 103, 101, 104, 105,
+                108, 109, 1, 8, 102, 103, 101, 104, 105,
+                108, 109, 1, 9, 102, 103, 101, 104, 105,
+            };
+            d.append(doc.data(), doc.size());
+            int32_t out[18] = {};
+            const int k = d.propose_series(doc.size(), 18, out, bytes, piece, false);
+            check(k == 18 && out[2] == 2 && out[3] == 0 && out[11] == 2 && out[12] == 1,
+                  "propose_series digit_run handles carry 19->20->21");
+        }
+        // 3) prompt_numbers follows an irregular list in the prompt
+        {
+            SuffixDrafter d;
+            const std::vector<int32_t> prompt = {12, 102, 15, 102, 23, 102, 42, 105};
+            const std::vector<int32_t> gen = {
+                108, 109, 12, 102, 103, 101, 104, 105,
+                108, 109, 15, 102, 103, 101, 104, 105,
+                108, 109, 23, 102, 103, 101, 104, 105,
+            };
+            d.append(prompt.data(), prompt.size());
+            d.append(gen.data(), gen.size());
+            int32_t out[8] = {};
+            const int k = d.propose_series(gen.size(), 8, out, bytes, piece, true);
+            check(k == 8 && out[2] == 42, "propose_series follows unambiguous prompt number list");
+        }
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 }  // namespace
