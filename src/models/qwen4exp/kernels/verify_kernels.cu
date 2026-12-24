@@ -332,9 +332,10 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
     __syncthreads();
     int i = (int) s_c[0], in = (int) s_c[1];
     __syncthreads();
+    const int first_n = min(n, kVerifySegMaxT);
     CommitPre<kVerifySegMaxT> cur, nxt;
     bool cur_state = i < total && i % per_layer < per_state && !in_place_item(a, i, per_layer);
-    if (cur_state) commit_pre_load(a, per_layer, n, i, cur);
+    if (cur_state) commit_pre_load(a, per_layer, first_n, i, cur);
     int unpub = 0;
     // The next claim travels through s_c[slot], and the slot alternates.  With one slot the lead's write of the
     // NEXT claim (below, before this iteration's barrier) could land before a slower warp had read the CURRENT one
@@ -347,9 +348,19 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
         uint32_t nn = 0;
         if (lead) nn = atomicAdd(claim, 1u);
         const bool next_state = in < total && in % per_layer < per_state && !in_place_item(a, in, per_layer);
-        if (next_state) commit_pre_load(a, per_layer, n, in, nxt);
+        if (next_state) commit_pre_load(a, per_layer, first_n, in, nxt);
         if (cur_state) {
-            commit_pre_run(a, per_layer, n, i, cur);
+            commit_pre_run(a, per_layer, first_n, i, cur);
+            for (int t0 = kVerifySegMaxT; t0 < n; t0 += kVerifySegMaxT) {
+                GdnCommitLayers ac = a;
+                ac.h += (size_t) t0 * a.C;
+                ac.gate += (size_t) t0 * a.h_v;
+                ac.beta += (size_t) t0 * a.h_v;
+                CommitPre<kVerifySegMaxT> p;
+                const int cn = min(n - t0, kVerifySegMaxT);
+                commit_pre_load(ac, per_layer, cn, i, p);
+                commit_pre_run(ac, per_layer, cn, i, p);
+            }
         } else if (i % per_layer >= per_state && !in_place_item(a, i, per_layer)) {
             const int l = i / per_layer, j = i - l * per_layer;
             gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
@@ -401,7 +412,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_dyn_kernel(GdnCommi
     const uint32_t e = ctl->w[kCtlWords * 8];
     const int set = (int) (e & 1u);
     if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0) st_release(ctl_word(ctl, set, 3), e);
-    commit_drain(a, min(*a.n_keep, kVerifySegMaxT), conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
+    commit_drain(a, min(*a.n_keep, kVerifySoloMaxT), conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
 }
 
 // The first node of a window: when the newest epoch has not been finished by a finisher yet, claims what the commit
@@ -419,7 +430,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(GdnCommitLay
     if (e == s_f) return;
     const int set = (int) (e & 1u);
     spin_until_eq(ctl_word(ctl, set, 2), e, abort, 1);
-    const int n = min(__ldcg(a.n_keep), kVerifySegMaxT);
+    const int n = min(__ldcg(a.n_keep), kVerifySoloMaxT);
     commit_drain(a, n, conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
     const int total = commit_total(a, conv_blocks);
     spin_until_eq(ctl_word(ctl, set, 1), (uint32_t) total, abort, 2);
@@ -445,7 +456,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
     uint32_t* const claim = ctl->w + (size_t) kCtlWords * 10;
     __shared__ int s_i;
     const bool lead = threadIdx.x == 0 && threadIdx.y == 0;
-    const int n = min(__ldcg(a.n_keep), kVerifySegMaxT);
+    const int n = min(__ldcg(a.n_keep), kVerifySoloMaxT);
     for (;;) {
         if (lead) {
             const int c = (int) min(__ldcg(claim), (uint32_t) total);
@@ -459,9 +470,16 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
         if (in_place_item(a, i, per_layer)) continue;   // its window wrote it
         const int l = i / per_layer, j = i - l * per_layer;
         if (j < per_state) {
-            CommitPre<kVerifySegMaxT> p;
-            commit_pre_load(a, per_layer, n, i, p);
-            commit_pre_run(a, per_layer, n, i, p);
+            for (int t0 = 0; t0 < n; t0 += kVerifySegMaxT) {
+                GdnCommitLayers ac = a;
+                ac.h += (size_t) t0 * a.C;
+                ac.gate += (size_t) t0 * a.h_v;
+                ac.beta += (size_t) t0 * a.h_v;
+                CommitPre<kVerifySegMaxT> p;
+                const int cn = min(n - t0, kVerifySegMaxT);
+                commit_pre_load(ac, per_layer, cn, i, p);
+                commit_pre_run(ac, per_layer, cn, i, p);
+            }
         } else {
             gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
                               a.qkv + (size_t) l * a.h_stride, a.C, n,

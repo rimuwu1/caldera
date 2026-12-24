@@ -35,7 +35,8 @@ void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks, int m
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
     const dim3 grid((unsigned) (blocks > 0 ? blocks : 1)), block(32, RG);
     if (max_n <= 8) gdn_commit_layers_pipe_kernel<8><<<grid, block, 0, (cudaStream_t) stream>>>(a, conv_blocks);
-    else gdn_commit_layers_pipe_kernel<kDecMaxT><<<grid, block, 0, (cudaStream_t) stream>>>(a, conv_blocks);
+    else if (max_n <= kDecMaxT) gdn_commit_layers_pipe_kernel<kDecMaxT><<<grid, block, 0, (cudaStream_t) stream>>>(a, conv_blocks);
+    else gdn_commit_layers_pipe_kernel<32><<<grid, block, 0, (cudaStream_t) stream>>>(a, conv_blocks);
     check("gdn_commit_layers");
 }
 
