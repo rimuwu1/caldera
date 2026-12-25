@@ -232,17 +232,18 @@ int decode(Context& context) {
         // first cell)
         bool first_window = true;
         std::vector<int32_t> window((size_t) o.spec), outv((size_t) o.spec);
-        std::vector<int64_t> accepted_hist((size_t) o.spec, 0);
+        const int spec_cap = std::min(o.spec, use_mtp ? basalt::kernels::kVerifySegMaxT : ver.solo_max_t());
+        std::vector<int64_t> accepted_hist((size_t) spec_cap, 0);
         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
-        const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
-        if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
+        const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, spec_cap) : spec_cap;
+        if (use_mtp && S_mtp < spec_cap) mtp.set_max_drafts(S_mtp - 1);
         if (use_mtp && !mtp.prewarm(err)) {
             basalt::log::error("basalt", "mtp: capturing the draft graphs failed: %s", err.c_str());
             return 1;
         }
         basalt::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
-        basalt::spec::DraftPolicy policy(o.spec, 0.03, false);   // MTP or lookup window (see draft_policy.hpp)
-        std::vector<int32_t> sbuf((size_t) o.spec, 0);
+        basalt::spec::DraftPolicy policy(spec_cap, 0.03, false);   // MTP or lookup window (see draft_policy.hpp)
+        std::vector<int32_t> sbuf((size_t) spec_cap, 0);
         int64_t sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
         if (o.suffix_draft > 0) {
             for (int64_t t : o.tokens) sfx.append((int32_t) t);
@@ -261,7 +262,7 @@ int decode(Context& context) {
             bool from_sfx = false;
             int sfx_match = 0;
             if (o.suffix_draft > 0 && !first_window) {
-                const int k = sfx.propose(o.spec - 1, sbuf.data());
+                const int k = sfx.propose(spec_cap - 1, sbuf.data());
                 sfx_match = sfx.last_match();
                 if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
                     const basalt::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);

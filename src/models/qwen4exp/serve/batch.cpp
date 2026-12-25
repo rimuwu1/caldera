@@ -219,7 +219,12 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         if (!df_rings(ss[i]->b_, e)) return false;
     for (int i = 0; i < n; ++i) {
         const basalt::model::DecodeRequest& r = reqs[i];
-        if (r.n_tokens < 1 || R + r.n_tokens > MR) { e = "a batch window of more than " + std::to_string(MR) + " rows"; return false; }
+        if (r.n_tokens < 1 || r.n_tokens > basalt::kernels::kVerifySegMaxT || R + r.n_tokens > MR) {
+            e = r.n_tokens > basalt::kernels::kVerifySegMaxT
+                    ? "a batch segment of " + std::to_string(r.n_tokens) + " rows"
+                    : "a batch window of more than " + std::to_string(MR) + " rows";
+            return false;
+        }
         Session& s = *ss[i];
         s.chain_ = c & 1;
         slots[i] = s.b_;

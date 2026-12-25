@@ -159,8 +159,10 @@ bool normalize_speculation_options(Options& o) {
     // --suffix-draft 0 turns it off.
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
-        o.spec = std::min(o.spec + 2, 32);   // kVerifySoloMaxT
+        // MTP draft_from rejects T > kVerifySegMaxT (8); wider solo windows require a non-MTP drafter.
+        o.spec = std::min(o.spec + 2, o.mtp.empty() ? 32 : 8);
     }
+    if (!o.mtp.empty() && o.spec > 8) o.spec = 8;   // kVerifySegMaxT
     return no_spec;
 }
 

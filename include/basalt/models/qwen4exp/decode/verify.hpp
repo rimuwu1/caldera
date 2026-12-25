@@ -211,7 +211,11 @@ public:
     /// The bytes of the device arena init carved.
     uint64_t arena_held() const { return arena_held_; }
     /// The rows of one solo window (a single sequence's): the graphs of those are captured for 1..solo_max_t().
-    int solo_max_t() const { return max_t_ < basalt::kernels::kVerifySoloMaxT ? max_t_ : basalt::kernels::kVerifySoloMaxT; }
+    /// Wide dense GDN (n_embd == 2560) has no tree32 kernel instantiated, so cap it at 16.
+    int solo_max_t() const {
+        const int cap = (g_ != nullptr && g_->n_embd == 2560) ? 16 : basalt::kernels::kVerifySoloMaxT;
+        return max_t_ < cap ? max_t_ : cap;
+    }
     /// The rows of a batch window the device-planned MoE tail holds (0: the tail is off; a window of more rows plans its
     /// experts on the host).
     int dm_rows() const { return dm_ != nullptr ? dm_rows_ : 0; }
