@@ -86,7 +86,7 @@ constexpr int kHipVLd = kDecKeys + 8; // 24 halves, 16B-aligned
 constexpr size_t kHipSmemBytes = (size_t) (kDecKeys * kHipKLd + HD * kHipVLd) * 2; // 10,496 B
 
 template <int RG, int KF>
-__global__ void __launch_bounds__(RG * 32, 2) attn_mma_hip_kernel(MmaArgs a, int rows) {
+__global__ void __launch_bounds__(RG * 32, RG <= 4 ? 2 : 1) attn_mma_hip_kernel(MmaArgs a, int rows) {
     using v8f32 = float __attribute__((ext_vector_type(8)));
 #if defined(__gfx1200__) || defined(__gfx1201__)
     using vf16 = _Float16 __attribute__((ext_vector_type(8)));
@@ -219,20 +219,36 @@ __global__ void __launch_bounds__(RG * 32, 2) attn_mma_hip_kernel(MmaArgs a, int
 
     const auto load_tile = [&](int tile) {
         constexpr int per_row = HD / 8; // 16
-        constexpr int kItems = (kDecKeys * per_row) / kThreads; // 8 for RG=1, 2 for RG=4
+        constexpr int kTotal = kDecKeys * per_row; // 256
+        if constexpr (kThreads > kTotal) {
+            if (tid < kTotal) {
+                const int j = tid / per_row, c = tid - j * per_row;
+                const int key = tile * kDecKeys + j;
+                const bool ok = key >= kmin && key <= kmax;
+                const int cell = ok ? (int) cell_of(key) : 0;
+                *reinterpret_cast<uint4*>(Kt + (size_t) j * kHipKLd + 8 * c) = decode8(cache.k, cache.cs, cell, c, ok);
+                const uint4 vv = decode8(cache.v, cache.vcs, cell, c, ok);
+                __half vh[8];
+                __builtin_memcpy(vh, &vv, 16);
 #pragma unroll
-        for (int u = 0; u < kItems; ++u) {
-            const int x = tid + u * kThreads;
-            const int j = x / per_row, c = x - j * per_row;
-            const int key = tile * kDecKeys + j;
-            const bool ok = key >= kmin && key <= kmax;
-            const int cell = ok ? (int) cell_of(key) : 0;
-            *reinterpret_cast<uint4*>(Kt + (size_t) j * kHipKLd + 8 * c) = decode8(cache.k, cache.cs, cell, c, ok);
-            const uint4 vv = decode8(cache.v, cache.vcs, cell, c, ok);
-            __half vh[8];
-            __builtin_memcpy(vh, &vv, 16);
+                for (int e = 0; e < 8; ++e) Vt[(size_t) (8 * c + e) * kHipVLd + j] = vh[e];
+            }
+        } else {
+            constexpr int kItems = kTotal / kThreads; // 8 for RG=1, 2 for RG=4, 1 for RG=8
 #pragma unroll
-            for (int e = 0; e < 8; ++e) Vt[(size_t) (8 * c + e) * kHipVLd + j] = vh[e];
+            for (int u = 0; u < kItems; ++u) {
+                const int x = tid + u * kThreads;
+                const int j = x / per_row, c = x - j * per_row;
+                const int key = tile * kDecKeys + j;
+                const bool ok = key >= kmin && key <= kmax;
+                const int cell = ok ? (int) cell_of(key) : 0;
+                *reinterpret_cast<uint4*>(Kt + (size_t) j * kHipKLd + 8 * c) = decode8(cache.k, cache.cs, cell, c, ok);
+                const uint4 vv = decode8(cache.v, cache.vcs, cell, c, ok);
+                __half vh[8];
+                __builtin_memcpy(vh, &vv, 16);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) Vt[(size_t) (8 * c + e) * kHipVLd + j] = vh[e];
+            }
         }
     };
 
@@ -856,11 +872,20 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
-    // a window's rows share their tiles: kDecRows rows of one segment a block (a tree's rows each read their own keys)
+    // a window's rows share their tiles: kDecRows (or 8/16 on HIP) rows of one segment a block (a tree's rows each read their own keys)
+#if defined(__HIPCC__)
+    const int rg = (rows > 1 && !d.tree && d.kv.at.n == 0) ? (rows > 8 ? 16 : rows > 4 ? 8 : kDecRows) : 1;
+    const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
+    if (rg == 16) launch<16>(a, rows, grid, st);
+    else if (rg == 8) launch<8>(a, rows, grid, st);
+    else if (rg > 1) launch<kDecRows>(a, rows, grid, st);
+    else launch<1>(a, rows, grid, st);
+#else
     const int rg = rows > 1 && !d.tree && d.kv.at.n == 0 ? kDecRows : 1;
     const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
     if (rg > 1) launch<kDecRows>(a, rows, grid, st);
     else launch<1>(a, rows, grid, st);
+#endif
     check("attn_chunks");
 }
 
