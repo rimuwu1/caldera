@@ -1444,10 +1444,342 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     }
 }
 
+#if defined(__HIPCC__)
+inline bool is_gfx12_attn_device() {
+    static std::atomic<int> cache[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int v = cache[dev].load(std::memory_order_acquire);
+    if (v != 0) return v > 0;
+    hipDeviceProp_t prop{};
+    bool ok = false;
+    if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
+        const char* a = prop.gcnArchName;
+        auto match = [&](const char* p) {
+            const size_t n = __builtin_strlen(p);
+            return __builtin_strncmp(a, p, n) == 0 && (a[n] == '\0' || a[n] == ':');
+        };
+        ok = match("gfx1200") || match("gfx1201");
+    }
+    cache[dev].store(ok ? 1 : -1, std::memory_order_release);
+    return ok;
+}
+
+struct SmemGfx12Nv4 {
+    alignas(16) __half Kt[16][HD + 8];            // 8,448 B
+    alignas(16) __half Vt[HD * 24 + (HD / 32) * 8]; // 12,416 B (+8 halves/32 rows cuts 8-way->2-way ds_store_b16 conflicts; aliases Q_rot/O_smem)
+    float qmax[4];                                // 16 B
+};
+__device__ __forceinline__ int vt_off(int d, int c) { return d * 24 + (d >> 5) * 8 + c; }
+static_assert(G * HD * (int) sizeof(float) <= (int) sizeof(SmemGfx12Nv4::Vt), "Q_rot/O_smem fits in Vt");
+static_assert(4 * G * 16 * (int) sizeof(float) <= (int) sizeof(SmemGfx12Nv4::Kt), "split-K S_part fits in Kt");
+
+// Native gfx12 Wave32 FP16 WMMA attention for NVFP4 KV with fused FWHT-256 rotations and sigmoid gate.
+// Zero ds_bpermute shuffles; 4 warps split Q*K across K (4 ks/warp = 16 qf VGPRs, reduced via Kt) and split P*V across HD=256 (64 dims/warp = 32 o VGPRs).
+__global__ void __launch_bounds__(THREADS, 3) prompt_attn_nvfp4_gated_gfx12_kernel(
+    const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ steps, int n_kv_heads, int page_size, float scale_log2,
+    int cap, const float* __restrict__ qf_gate, uint16_t* __restrict__ o16) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using v8f32 = float __attribute__((ext_vector_type(8)));
+    using vf16 = _Float16 __attribute__((ext_vector_type(8)));
+    constexpr int KS = HD / 16;          // 16
+    constexpr int KS_W = KS / 4;         // 4 Q*K k-steps per warp (4-way split-K)
+    constexpr int DT_W = (HD / 4) / 16;  // 4 output 16-dim tiles per warp
+    constexpr int NQ = (G + 3) / 4;      // heads per warp in prologue/epilogue
+
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    SmemGfx12Nv4& S = *reinterpret_cast<SmemGfx12Nv4*>(smem_raw);
+    float* const Q_rot = reinterpret_cast<float*>(&S.Vt[0]);
+    float* const O_smem = reinterpret_cast<float*>(&S.Vt[0]);
+
+    const int qi = blockIdx.x, kvh = blockIdx.y;
+    const int n_head = n_kv_heads * G;
+    q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    o16 += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    qf_gate += (size_t) qi * n_head * 2 * HD + (size_t) kvh * G * 2 * HD + HD;
+    ids += (size_t) qi * cap;
+
+    const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int l_row = lane & 15, half = lane >> 4;
+
+    auto lds_sync = []() {
+        asm volatile("s_wait_dscnt 0" ::: "memory");
+        __builtin_amdgcn_s_barrier_signal(-1);
+        __builtin_amdgcn_s_barrier_wait(-1);
+        asm volatile("" ::: "memory");
+    };
+
+    // Prologue: FWHT-256 Q in registers into Q_rot (aliasing Vt), compute power-of-two prescale.
+    float qm = 0.0f;
+#pragma unroll
+    for (int j = 0; j < NQ; ++j) {
+        const int r = warp + 4 * j;
+        if (r < G) {
+            float qr[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) qr[k] = q[(size_t) r * HD + 32 * k + lane];
+            fwht256_regs(qr, lane, 1.0f / 16.0f);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                qm = fmaxf(qm, fabsf(qr[k]));
+                Q_rot[(size_t) r * HD + 32 * k + lane] = qr[k];
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
+    if (lane == 0) S.qmax[warp] = qm;
+    lds_sync();
+    qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
+    int qe = 0;
+    if (qm > 0.0f) frexpf(qm, &qe);
+    const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
+
+    // Load this warp's 4-slice of Q into gfx12 WMMA B-fragments once (pad heads G..15 = 0).
+    vf16 qf[KS_W];
+    const int ks_warp = warp * KS_W;
+    if (l_row < G) {
+        const float* qr_row = Q_rot + (size_t) l_row * HD + ks_warp * 16 + half * 8;
+#pragma unroll
+        for (int ks = 0; ks < KS_W; ++ks) {
+            const float4 q0 = *reinterpret_cast<const float4*>(qr_row + ks * 16);
+            const float4 q1 = *reinterpret_cast<const float4*>(qr_row + ks * 16 + 4);
+            __half2 qh[4] = {__floats2half2_rn(q0.x * qup, q0.y * qup),
+                             __floats2half2_rn(q0.z * qup, q0.w * qup),
+                             __floats2half2_rn(q1.x * qup, q1.y * qup),
+                             __floats2half2_rn(q1.z * qup, q1.w * qup)};
+            __builtin_memcpy(&qf[ks], qh, 16);
+        }
+    } else {
+        const vf16 z = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int ks = 0; ks < KS_W; ++ks) qf[ks] = z;
+    }
+    lds_sync();   // all warps finished reading Q_rot before Vt is overwritten
+
+    auto decode_raw18 = [&](uint16_t db, const uint32_t (&w)[4], __half (&lo)[16], __half (&hi)[16]) {
+        const __half2 sp = nv4_scale_pair(db);
+        const __half2 s_lo = __low2half2(sp), s_hi = __high2half2(sp);
+        __half2 o_lo[8], o_hi[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t d[4];
+            e2m1x8_f16x2(w[j], d);
+            const uint32_t p0l = __byte_perm(d[0], d[1], 0x5410u);
+            const uint32_t p1l = __byte_perm(d[2], d[3], 0x5410u);
+            const uint32_t p0h = __byte_perm(d[0], d[1], 0x7632u);
+            const uint32_t p1h = __byte_perm(d[2], d[3], 0x7632u);
+            o_lo[2 * j + 0] = __hmul2(*reinterpret_cast<const __half2*>(&p0l), s_lo);
+            o_lo[2 * j + 1] = __hmul2(*reinterpret_cast<const __half2*>(&p1l), s_lo);
+            o_hi[2 * j + 0] = __hmul2(*reinterpret_cast<const __half2*>(&p0h), s_hi);
+            o_hi[2 * j + 1] = __hmul2(*reinterpret_cast<const __half2*>(&p1h), s_hi);
+        }
+        __builtin_memcpy(lo, o_lo, 32);
+        __builtin_memcpy(hi, o_hi, 32);
+    };
+
+    const int ld_row = t >> 3;   // 0..15 (16 cells)
+    const int ld_blk = t & 7;    // 0..7  (8 NVFP4 blocks of 32 dims)
+    const int d_warp = warp * 64;
+
+    auto fetch_tile = [&](int tile, bool& ok, uint16_t& db_k, uint32_t (&wk)[4], uint16_t& db_v, uint32_t (&wv)[4]) {
+        const int c_idx = tile * 16 + ld_row;
+        ok = c_idx < n;
+        if (ok) {
+            const int cell = __ldg(ids + c_idx);
+            const long long page = (long long) __ldg(p.page_table + cell / page_size);
+            const size_t row_off = (size_t) ((page * n_kv_heads + kvh) * page_size + (cell % page_size)) * NV4_ROWB +
+                                   (size_t) ld_blk * 18;
+            const uint8_t* kp = p.k_q4 + row_off;
+            const uint8_t* vp = p.v_q4 + row_off;
+            __builtin_memcpy(&db_k, kp, 2);
+            __builtin_memcpy(wk, kp + 2, 16);
+            __builtin_memcpy(&db_v, vp, 2);
+            __builtin_memcpy(wv, vp + 2, 16);
+        }
+    };
+
+    auto store_tile = [&](bool ok, uint16_t db_k, const uint32_t (&wk)[4], uint16_t db_v, const uint32_t (&wv)[4]) {
+        if (ok) {
+            __half lo[16], hi[16];
+            decode_raw18(db_k, wk, lo, hi);
+            *reinterpret_cast<uint4*>(&S.Kt[ld_row][ld_blk * 32 + 0])  = *reinterpret_cast<const uint4*>(&lo[0]);
+            *reinterpret_cast<uint4*>(&S.Kt[ld_row][ld_blk * 32 + 8])  = *reinterpret_cast<const uint4*>(&lo[8]);
+            *reinterpret_cast<uint4*>(&S.Kt[ld_row][ld_blk * 32 + 16]) = *reinterpret_cast<const uint4*>(&hi[0]);
+            *reinterpret_cast<uint4*>(&S.Kt[ld_row][ld_blk * 32 + 24]) = *reinterpret_cast<const uint4*>(&hi[8]);
+            decode_raw18(db_v, wv, lo, hi);
+#pragma unroll
+            for (int e = 0; e < 16; ++e) {
+                S.Vt[vt_off(ld_blk * 32 + e, ld_row)]      = lo[e];
+                S.Vt[vt_off(ld_blk * 32 + 16 + e, ld_row)] = hi[e];
+            }
+        } else {
+            const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&S.Kt[ld_row][ld_blk * 32 + 0])  = z4;
+            *reinterpret_cast<uint4*>(&S.Kt[ld_row][ld_blk * 32 + 8])  = z4;
+            *reinterpret_cast<uint4*>(&S.Kt[ld_row][ld_blk * 32 + 16]) = z4;
+            *reinterpret_cast<uint4*>(&S.Kt[ld_row][ld_blk * 32 + 24]) = z4;
+            const __half hz = __float2half_rn(0.0f);
+#pragma unroll
+            for (int e = 0; e < 16; ++e) {
+                S.Vt[vt_off(ld_blk * 32 + e, ld_row)]      = hz;
+                S.Vt[vt_off(ld_blk * 32 + 16 + e, ld_row)] = hz;
+            }
+        }
+    };
+
+    v8f32 o[DT_W];
+#pragma unroll
+    for (int dt = 0; dt < DT_W; ++dt) o[dt] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float m = -INFINITY, l = 0.f;
+
+    const int n_tiles = (n + 15) / 16;
+    bool pf_ok = false;
+    uint16_t pf_dbk = 0, pf_dbv = 0;
+    uint32_t pf_wk[4] = {}, pf_wv[4] = {};
+    if (n_tiles > 0) {
+        fetch_tile(0, pf_ok, pf_dbk, pf_wk, pf_dbv, pf_wv);
+        store_tile(pf_ok, pf_dbk, pf_wk, pf_dbv, pf_wv);
+        lds_sync();
+    }
+    for (int tile = 0; tile < n_tiles; ++tile) {
+        // Overlap tile + 1's 3-hop random global loads (ids -> page_table -> k_q4/v_q4) with tile's 20 WMMAs.
+        if (tile + 1 < n_tiles) fetch_tile(tile + 1, pf_ok, pf_dbk, pf_wk, pf_dbv, pf_wv);
+
+        // S^T = K * Q^T split 4 ways across warps (4 native gfx12 WMMAs per warp instead of 16)
+        v8f32 s = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int ks = 0; ks < KS_W; ++ks) {
+            const uint4 kv = *reinterpret_cast<const uint4*>(&S.Kt[l_row][(ks_warp + ks) * 16 + half * 8]);
+            vf16 kf;
+            __builtin_memcpy(&kf, &kv, 16);
+            s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kf, qf[ks], s);
+        }
+        // Reduce 4 partial S^T tiles by reusing Kt (4 * G * 16 * 4 B <= 3 KiB < 8.4 KiB Kt).
+        lds_sync();
+        float* const sp_base = reinterpret_cast<float*>(&S.Kt[0][0]);
+        if (l_row < G) {
+            float* wp_dst = sp_base + (size_t) (warp * G + l_row) * 16 + half * 8;
+            *reinterpret_cast<float4*>(wp_dst)     = make_float4(s[0], s[1], s[2], s[3]);
+            *reinterpret_cast<float4*>(wp_dst + 4) = make_float4(s[4], s[5], s[6], s[7]);
+        }
+        lds_sync();
+        if (l_row < G) {
+            s = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const float* wp_src = sp_base + (size_t) (w * G + l_row) * 16 + half * 8;
+                const float4 a = *reinterpret_cast<const float4*>(wp_src);
+                const float4 b = *reinterpret_cast<const float4*>(wp_src + 4);
+                s[0] += a.x; s[1] += a.y; s[2] += a.z; s[3] += a.w;
+                s[4] += b.x; s[5] += b.y; s[6] += b.z; s[7] += b.w;
+            }
+        }
+
+        // Online softmax in log2 domain (single xor-16 shuffle)
+        float mx = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int c = tile * 16 + half * 8 + i;
+            s[i] = c < n ? s[i] * qdown : -INFINITY;
+            mx = fmaxf(mx, s[i]);
+        }
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 16));
+        const float nm = fmaxf(m, mx);
+        const float corr = (m == -INFINITY) ? 0.0f : exp2f(m - nm);
+        m = nm;
+        vf16 pf;
+        float bl = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float pv = (s[i] == -INFINITY) ? 0.0f : exp2f(s[i] - nm);
+            bl += pv;
+            pf[i] = static_cast<_Float16>(__float2half_rn(pv));
+        }
+        bl += __shfl_xor_sync(0xffffffffu, bl, 16);
+        l = fmaf(l, corr, bl);
+        if (__any_sync(0xffffffffu, corr != 1.0f)) {
+#pragma unroll
+            for (int dt = 0; dt < DT_W; ++dt)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[dt][i] *= corr;
+        }
+
+        // O^T = V^T * P^T (4 native gfx12 WMMAs per warp, pf stays in registers)
+#pragma unroll
+        for (int dt = 0; dt < DT_W; ++dt) {
+            const int d_row = d_warp + dt * 16 + l_row;
+            const uint4 vv = *reinterpret_cast<const uint4*>(&S.Vt[vt_off(d_row, half * 8)]);
+            vf16 vf_a;
+            __builtin_memcpy(&vf_a, &vv, 16);
+            o[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vf_a, pf, o[dt]);
+        }
+        if (tile + 1 < n_tiles) {
+            lds_sync();
+            store_tile(pf_ok, pf_dbk, pf_wk, pf_dbv, pf_wv);
+            lds_sync();
+        }
+    }
+
+    // Epilogue: normalize into O_smem (aliasing Vt), FWHT-256 back in registers, apply sigmoid gate.
+    lds_sync();
+    if (l_row < G) {
+        const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+        float* o_dst = O_smem + (size_t) l_row * HD + d_warp + half * 8;
+#pragma unroll
+        for (int dt = 0; dt < DT_W; ++dt) {
+            *reinterpret_cast<float4*>(o_dst + dt * 16) =
+                make_float4(o[dt][0] * inv, o[dt][1] * inv, o[dt][2] * inv, o[dt][3] * inv);
+            *reinterpret_cast<float4*>(o_dst + dt * 16 + 4) =
+                make_float4(o[dt][4] * inv, o[dt][5] * inv, o[dt][6] * inv, o[dt][7] * inv);
+        }
+    }
+    lds_sync();
+#pragma unroll
+    for (int j = 0; j < NQ; ++j) {
+        const int r = warp + 4 * j;
+        if (r >= G) continue;
+        float reg[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) reg[k] = O_smem[(size_t) r * HD + 32 * k + lane];
+        fwht256_regs(reg, lane, 1.0f / 16.0f);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int e = 32 * k + lane;
+            o16[(size_t) r * HD + e] = gate_out(reg[k], qf_gate[(size_t) r * 2 * HD + e]);
+        }
+    }
+#endif
+}
+#endif
+
 template <int KIND, bool GATE>
 bool launch_warp(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* qf, uint16_t* o16) {
     if ((reinterpret_cast<uintptr_t>(q) & 15) != 0) return false;   // the kernel reads q in float4s: the caller falls back
+#if defined(__HIPCC__)
+    if constexpr (KIND == KV3_NVFP4 && GATE) {
+        if (is_gfx12_attn_device()) {
+            const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
+            const int bytes = (int) sizeof(SmemGfx12Nv4);
+            for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
+                const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
+                prompt_attn_nvfp4_gated_gfx12_kernel<<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+                    q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
+                    (int) s.page_size, scale_log2, (int) cap, qf + q0 * s.n_head * 2 * HD,
+                    o16 + q0 * s.n_head * HD);
+            }
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                basalt::log::error("basalt", "qsa_prompt_attn_batch (gfx12 nvfp4): %s", cudaGetErrorString(e));
+                std::exit(1);
+            }
+            return true;
+        }
+    }
+#endif
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device (a layer split runs this on several)
     int dev = 0;
     cudaGetDevice(&dev);
