@@ -5,6 +5,7 @@
 
 #include "basalt/gpu/runtime.hpp"
 
+#include <atomic>
 #include <stdexcept>
 #include <string>
 
@@ -16,11 +17,11 @@ void check(const char* what) {
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
-// One block of kPlanThreads, a thread an expert: the (row, slot) pairs counted by expert (the experts on the card); every
+// One block of 256 or 512 threads, one thread per expert: the (row, slot) pairs counted by expert; every
 // warp scans its experts' counts at once and adds the warps' before it, giving each used expert its group and first entry;
 // each pair then takes its place in its group after the pairs before it that chose the same expert (plan_entries). The
 // blob table (constant) is staged in shared memory before pdl_wait, the pairs' choices after it.
-constexpr int kPlanThreads = 256;
+template <int kPlanThreads>
 __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* __restrict__ ids, int n, int n_expert,
                                                                  const unsigned long long* __restrict__ blobs, unsigned long long* __restrict__ ptr,
                                                                  int32_t* __restrict__ start, int32_t* __restrict__ n_groups,
@@ -46,9 +47,10 @@ __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* _
     pdl_launch_dependents();
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const int x = ids[i];
+        const int id = ids[i];
+        const int x = (unsigned) id < (unsigned) n_expert ? id : -1;
         sid[i] = x;
-        if (blob[x]) atomicAdd(&count[x], 1);
+        if (x >= 0 && blob[x]) atomicAdd(&count[x], 1);
     }
     __syncthreads();
     const int c = e < n_expert ? count[e] : 0;
@@ -179,10 +181,29 @@ void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned 
     const int n = rows * k;
     if (n <= 0) return;
     if (n > kPlanMaxPairs) throw std::runtime_error("moe_plan: more pairs than kPlanMaxPairs");
-    if (n_expert > kPlanThreads) throw std::runtime_error("moe_plan: more experts than a block's threads");
-    launch_pdl(moe_plan_kernel, dim3(1), dim3(kPlanThreads),
-               (size_t) n_expert * (2 * sizeof(unsigned long long) + (2 + kPlanThreads / 32) * sizeof(int32_t)) + (size_t) n * sizeof(int32_t),
-               (cudaStream_t) stream, ids, n, n_expert, blobs, ptr, start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
+    if (n_expert <= 0 || n_expert > kMaxExpert) throw std::runtime_error("moe_plan: expert count outside 1..512");
+    const auto smem = [](int threads, int experts, int pairs) {
+        return (size_t) experts * (2 * sizeof(unsigned long long) + (2 + threads / 32) * sizeof(int32_t)) +
+               (size_t) pairs * sizeof(int32_t);
+    };
+    if (n_expert <= 256) {
+        launch_pdl(moe_plan_kernel<256>, dim3(1), dim3(256), smem(256, n_expert, n), (cudaStream_t) stream,
+                   ids, n, n_expert, blobs, ptr, start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
+    } else {
+        int dev = -1;
+        if (cudaGetDevice(&dev) != cudaSuccess) throw std::runtime_error("moe_plan: cannot identify the current device");
+        static std::atomic<uint64_t> configured{0};
+        const uint64_t bit = dev >= 0 && dev < 64 ? uint64_t(1) << dev : 0;
+        if (!bit || !(configured.load(std::memory_order_relaxed) & bit)) {
+            // Configure for the maximum on each card, not whichever input happens to launch first.
+            if (cudaFuncSetAttribute(moe_plan_kernel<512>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     (int) smem(512, kMaxExpert, kPlanMaxPairs)) != cudaSuccess)
+                throw std::runtime_error("moe_plan: cannot reserve shared memory for the 512-expert planner");
+            configured.fetch_or(bit, std::memory_order_relaxed);
+        }
+        launch_pdl(moe_plan_kernel<512>, dim3(1), dim3(512), smem(512, n_expert, n), (cudaStream_t) stream,
+                   ids, n, n_expert, blobs, ptr, start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
+    }
     check("moe_plan");
 }
 

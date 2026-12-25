@@ -1844,9 +1844,15 @@ if(Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/protocol_test.py
                           $<TARGET_FILE:protocol_test>)
   set_tests_properties(protocol_test PROPERTIES TIMEOUT 60)
-  # the two flag tests start the executable, which cannot start on the hosted Windows runner (no cuBLAS runtime DLL,
+  # the flag tests start the executable, which cannot start on the hosted Windows runner (no cuBLAS runtime DLL,
   # as for version_flag_test); the Linux run covers the flags for every platform
   if(NOT WIN32)
+    if(BASALT_MODEL_MISTRAL5)
+      basalt_cpu_test(NAME mistral5_cli_flags_test
+                      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/mistral5_cli_flags_test.py
+                              $<TARGET_FILE:basalt>)
+      set_tests_properties(mistral5_cli_flags_test PROPERTIES TIMEOUT 60)
+    endif()
     # --gap-warnings: its value is consumed and checked while parsing, with no model and no GPU
     basalt_cpu_test(NAME gap_warnings_flag_test
                     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/gap_warnings_flag_test.py
@@ -3144,6 +3150,11 @@ endif()  # BASALT_BACKEND STREQUAL "CUDA" (native_expert_parity..iq1s_parity)
   basalt_cpu_test(NAME stq_pair1_parity COMMAND stq_pair1_parity)
   set_tests_properties(stq_pair1_parity PROPERTIES TIMEOUT 300)
 if(BASALT_BACKEND STREQUAL "CUDA" OR BASALT_BACKEND STREQUAL "HIP")
+  add_executable(expert_plan_width_test tests/kernels/expert_plan_width_test.cpp)
+  target_include_directories(expert_plan_width_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(expert_plan_width_test PRIVATE kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME expert_plan_width_test COMMAND expert_plan_width_test)
+
   # the EXL3 experts' GPU decode and the prompt path's dequantizer against the same reference (--bench: timings)
   add_executable(exl3_gpu_parity tests/kernels/exl3_gpu_parity.cpp)
   target_include_directories(exl3_gpu_parity PRIVATE ${_gpu_include_directories})

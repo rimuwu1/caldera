@@ -268,10 +268,33 @@ __device__ void emit_cells(const uint64_t* sel, const Query& q, unsigned* bits, 
     for (int i = tid; i < words; i += PT) bits[i] = 0u;
     if (tid == 0) low = ~0ull;
     __syncthreads();
+    // Only a partial final block needs the K-th key. Reduce the 64-bit
+    // score and block-id keys lexicographically before touching low.
+    uint64_t local = ~uint64_t(0);
     for (int i = tid; i < q.K; i += PT) {
-        const int b = key_id(sel[i]);
+        const uint64_t key = sel[i];
+        const int b = key_id(key);
         atomicOr(&bits[b >> 5], 1u << (b & 31));
-        atomicMin(&low, (unsigned long long) sel[i]);
+        if (key < local) local = key;
+    }
+    if (q.last_cells != RB) {
+        const unsigned score = (unsigned) (local >> 32);
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+        unsigned best = score;
+        for (int off = 16; off > 0; off >>= 1) {
+            const unsigned o = __shfl_xor_sync(~0u, best, off, 32);
+            if (o < best) best = o;
+        }
+        unsigned id = score == best ? (unsigned) local : ~0u;
+        for (int off = 16; off > 0; off >>= 1) {
+            const unsigned o = __shfl_xor_sync(~0u, id, off, 32);
+            if (o < id) id = o;
+        }
+#else
+        const unsigned best = __reduce_min_sync(~0u, score);
+        const unsigned id = __reduce_min_sync(~0u, score == best ? (unsigned) local : ~0u);
+#endif
+        if ((tid & 31) == 0) atomicMin(&low, ((unsigned long long) best << 32) | id);
     }
     __syncthreads();
     const int last = key_id((uint64_t) low);

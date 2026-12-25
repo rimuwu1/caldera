@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 #include "basalt/log.hpp"
 
 namespace basalt::kernels {
@@ -194,26 +195,12 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
     if (tid < 32)
 #pragma unroll
         for (int j = 0; j < G; ++j) sm.control[j].pad[tid] = 0;
-    // the decays of value head qh + 16 j, lanes 16 j .. 16 j + 15
-    if (tid < CK * G) {
-        const int j = tid / CK, i = tid % CK, head = qh + j * HK;
-        const int live = min(32, CK * G - 32 * warp);
-        const unsigned mask = live == 32 ? 0xffffffffu : (1u << live) - 1u;
-        const int64_t off = (int64_t) (start + i) * HV + head;
-        float g = i < length ? gate[off] : 0.0f;
-        sm.beta[j][i] = i < length ? beta[off] : 0.0f;
-#pragma unroll
-        for (int o = 1; o < CK; o <<= 1) {
-            const float prev = __shfl_up_sync(mask, g, o, CK);
-            if (i >= o) g += prev;
-        }
-        sm.prefix[j][i] = g;
-        sm.control[j].prefix[i] = ex2(g * kLog2E);
-        const float last = __shfl_sync(mask, g, CK - 1, CK);
-        sm.control[j].suffix[i] = ex2((last - g) * kLog2E);
-    }
     __syncthreads();
-    // K K^T (warp 0) and Q K^T (warp 1) from the BF16 q/k the recurrence reads
+    // Run three independent phases concurrently after sm.qk is ready (#4023):
+    //   warps 0..1: K K^T and Q K^T into sm.gram
+    //   warps 2..3 (first CK*G lanes): gate/beta loads and cumulative decays
+    //   warps 4..7: stream sm.qk to qk_out
+    const int chunks = (T + CK - 1) / CK;
     if (tid < 64) {
         const __nv_bfloat16* a = tid < 32 ? sm.qk.k : sm.qk.q;
 #if defined(__gfx1200__) || defined(__gfx1201__)
@@ -272,6 +259,29 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
                 sm.gram[warp][r * CK + c] = acc[n][i];
             }
 #endif
+    } else if (tid < 64 + CK * G) {
+        // the decays of value head qh + 16 j, lanes 16 j .. 16 j + 15
+        const int dtid = tid - 64, dwarp = dtid >> 5;
+        const int j = dtid / CK, i = dtid % CK, head = qh + j * HK;
+        const int live = min(32, CK * G - 32 * dwarp);
+        const unsigned mask = live == 32 ? 0xffffffffu : (1u << live) - 1u;
+        const int64_t off = (int64_t) (start + i) * HV + head;
+        float g = i < length ? gate[off] : 0.0f;
+        sm.beta[j][i] = i < length ? beta[off] : 0.0f;
+#pragma unroll
+        for (int o = 1; o < CK; o <<= 1) {
+            const float prev = __shfl_up_sync(mask, g, o, CK);
+            if (i >= o) g += prev;
+        }
+        sm.prefix[j][i] = g;
+        sm.control[j].prefix[i] = ex2(g * kLog2E);
+        const float last = __shfl_sync(mask, g, CK - 1, CK);
+        sm.control[j].suffix[i] = ex2((last - g) * kLog2E);
+    } else if (tid >= 128) {
+        uint4* qd = reinterpret_cast<uint4*>(qk_out + (int64_t) qh * chunks + chunk);
+        const uint4* qs4 = reinterpret_cast<const uint4*>(&sm.qk);
+#pragma unroll
+        for (int i = tid - 128; i < (int) (sizeof(QkChunk) / 16); i += 128) qd[i] = qs4[i];
     }
     __syncthreads();
     for (int e = tid; e < G * CK * CK; e += NTH) {
@@ -287,7 +297,11 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
 #endif
     }
     __syncthreads();
-    // forward substitution for (I + L)^-1, warp j for value head j, one column per lane
+    // forward substitution for (I + L)^-1, warp j for value head j, one column per lane;
+    // warps G..7 stream the already-finished mqk/prefix/suffix/pad tail of Control in parallel (#4023).
+    constexpr int CW = (int) (sizeof(Control) / 16);
+    constexpr int SW = (int) (sizeof(sm.control[0].solve) / 16);
+    constexpr int TW = CW - SW;
     if (warp < G) {
         const int c = lane & 15;
         const float* lower = sm.lower[warp];
@@ -300,6 +314,12 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
             if (lane < 16) solve[square_index(r, c)] = v;
             __syncwarp();
         }
+    } else {
+        for (int e = tid - G * 32; e < G * TW; e += NTH - G * 32) {
+            const int j = e / TW, w = SW + (e % TW);
+            reinterpret_cast<uint4*>(ctl_out + (int64_t) (qh + j * HK) * chunks + chunk)[w] =
+                reinterpret_cast<const uint4*>(&sm.control[j])[w];
+        }
     }
     __syncthreads();
     for (int e = tid; e < G * CK * CK; e += NTH) {
@@ -311,17 +331,11 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
 #endif
     }
     __syncthreads();
-    const int chunks = (T + CK - 1) / CK;
-    constexpr int CW = (int) (sizeof(Control) / 16);
-    for (int e = tid; e < G * CW; e += NTH) {
-        const int j = e / CW;
-        reinterpret_cast<uint4*>(ctl_out + (int64_t) (qh + j * HK) * chunks + chunk)[e % CW] =
-            reinterpret_cast<const uint4*>(&sm.control[j])[e % CW];
+    for (int e = tid; e < G * SW; e += NTH) {
+        const int j = e / SW, w = e % SW;
+        reinterpret_cast<uint4*>(ctl_out + (int64_t) (qh + j * HK) * chunks + chunk)[w] =
+            reinterpret_cast<const uint4*>(&sm.control[j])[w];
     }
-    uint4* qd = reinterpret_cast<uint4*>(qk_out + (int64_t) qh * chunks + chunk);
-    const uint4* qs4 = reinterpret_cast<const uint4*>(&sm.qk);
-#pragma unroll
-    for (int i = tid; i < (int) (sizeof(QkChunk) / 16); i += NTH) qd[i] = qs4[i];
 }
 
 // ---------------------------------------------------------------- the recurrence
@@ -1435,7 +1449,14 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
             const float zv = ld1(z + base + col);
             const float val = oc[k] * inv * gamma[col] * (act == GdnGate::Silu ? zv * sigm(zv) : sigm(zv));
             if constexpr (Out == NormOut::Half) {
-                if (y16) y16[base + col] = __half_as_ushort(__float2half_rn(val));
+                if (y16) {
+                    float f = val;
+                    if constexpr (std::is_same_v<In, __nv_bfloat16>) {
+                        f = __bfloat162float(__float2bfloat16_rn(val));
+                        if (!isnan(f)) f = fminf(fmaxf(f, -65504.0f), 65504.0f);
+                    }
+                    y16[base + col] = __half_as_ushort(__float2half_rn(f));
+                }
                 if (yn) yn[base + col] = val;
             } else if constexpr (Keep) {
                 v[i][k] = Out == NormOut::I8 ? prefill::i8::round_f16(val) : val;   // I8: the FP16 rows' rounding
@@ -1693,14 +1714,14 @@ void gdn_recurrence(float* state, float* history, const float* qkv, const float*
 void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, const float* conv_w, const float* gate,
                          const float* beta, const uint16_t* z, const float* gamma, float eps, void* work, void* y, int64_t T,
                          void* stream, GdnGate act, uint8_t* y8, float* y8_scale, uint16_t* yn16, float* rowmax, int v_heads,
-                         int8_t* yq, float* yq_scale) {
+                         int8_t* yq, float* yq_scale, uint16_t* yh) {
     const auto* qb = reinterpret_cast<const __nv_bfloat16*>(qkv);
     const auto* zb = reinterpret_cast<const __nv_bfloat16*>(z);
     if (v_heads == 32)
-        recurrence_impl<__nv_bfloat16, 32>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), nullptr, T, stream, act,
+        recurrence_impl<__nv_bfloat16, 32>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,
                                            nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
     else
-        recurrence_impl<__nv_bfloat16, 48>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), nullptr, T, stream, act,
+        recurrence_impl<__nv_bfloat16, 48>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,
                                            nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
 }
 
