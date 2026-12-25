@@ -37,7 +37,7 @@ public:
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
     /// (model/beside.hpp), at most two slices in flight. `l1` (>= 0): only layers 0 .. l1 - 1 (a split's main card).
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
-               int l1 = -1);
+               int l1 = -1, bool taps = true, bool kv_only = false);
     /// [vision] A picture's rows in place of embedded tokens: `rows` fp32 [n][n_embd] (host memory, staged before the call
     /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk and not past
     /// the next multiple of kChunk, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
@@ -62,7 +62,7 @@ public:
     /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
     /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input.
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
-                 bool paced);
+                 bool paced, bool taps = true, bool kv_only = false);
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
     float* xn_rows() const { return tmp_; }    ///< the next STQ layer's normed input rows [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))

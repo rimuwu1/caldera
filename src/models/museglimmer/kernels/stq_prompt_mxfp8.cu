@@ -262,6 +262,7 @@ struct DequantArgs {
     uint8_t* w_scales;
     int K, row0, strip_rows, n, n_mat;
     uint32_t mult, mask0, mask1;
+    int dst_m_off;   // first strip matrix of this launch (0; 1 for the up matrix of a mixed-rate dual)
 };
 
 template<int N>
@@ -325,6 +326,7 @@ __global__ void __launch_bounds__(128) stq_dequant_pair1_mxfp8_kernel(DequantArg
 
     const int pb_strip = a.strip_rows / 32;
     const int m = (int) blockIdx.x / pb_strip;
+    const int dst_m = a.dst_m_off + m;
     const int pb_local = (int) blockIdx.x % pb_strip;
     const int pb_global = (a.row0 >> 5) + pb_local;
     const int kt_n = a.K / 16;
@@ -348,14 +350,14 @@ __global__ void __launch_bounds__(128) stq_dequant_pair1_mxfp8_kernel(DequantArg
         pack_row_mxfp8(af0[1], af0[3], af1[1], af1[3], smem_w[warp][gid + 8], smem_s[bd * 16 + gid + 8][warp], tig);
         __syncwarp();
         const int rl = lane >> 1, half16 = lane & 1;
-        const size_t dst_row = (size_t) m * (size_t) a.strip_rows + (size_t) (32 * pb_local + 16 * bd + rl);
+        const size_t dst_row = (size_t) dst_m * (size_t) a.strip_rows + (size_t) (32 * pb_local + 16 * bd + rl);
         *reinterpret_cast<uint4*>(a.w_codes + dst_row * (size_t) a.K + (size_t) bk * 32 + (size_t) half16 * 16) =
             *reinterpret_cast<const uint4*>(&smem_w[warp][rl][half16 * 16]);
         __syncwarp();
     }
     __syncthreads();
     if (tx < 32) {
-        const size_t dst_row = (size_t) m * (size_t) a.strip_rows + (size_t) (32 * pb_local + tx);
+        const size_t dst_row = (size_t) dst_m * (size_t) a.strip_rows + (size_t) (32 * pb_local + tx);
         *reinterpret_cast<uint32_t*>(a.w_scales + dst_row * (size_t) (a.K >> 5) + (size_t) blockIdx.y * 4) =
             *reinterpret_cast<const uint32_t*>(smem_s[tx]);
     }
@@ -708,7 +710,7 @@ void ensure_mxfp8_smem() {
 size_t align256(size_t n) { return (n + 255u) & ~(size_t) 255u; }
 
 void launch_dequant(const StqDenseMat& m0, const StqDenseMat* m1, uint8_t* w_codes, uint8_t* w_scales,
-                    int row0, int strip_rows, cudaStream_t st) {
+                    int row0, int strip_rows, int dst_m_off, cudaStream_t st) {
     const PairRow pr = pair_row(m0.rate_n);
     DequantArgs a{};
     a.w0 = reinterpret_cast<const uint32_t*>(m0.trellis);
@@ -723,6 +725,7 @@ void launch_dequant(const StqDenseMat& m0, const StqDenseMat* m1, uint8_t* w_cod
     a.mult = pr.mult;
     a.mask0 = pr.mask0;
     a.mask1 = pair_mask1_rot3(pr);
+    a.dst_m_off = dst_m_off;
     const dim3 grd((unsigned) (a.n_mat * (strip_rows / 32)), (unsigned) (a.K / kHad));
     const dim3 blk(128);
     switch (a.n) {
@@ -775,11 +778,13 @@ void run_single_mxfp8_strips(const StqDenseMat& m, const uint8_t* a_codes, const
     const int strip_max = max_strip_rows_for(w_pool_bytes, (int) m.K, 1, StqPromptScratch::kStripRows);
     if (strip_max < 128) throw std::runtime_error("stq_prompt_mxfp8: weight strip pool too small");
     const int total = (int) m.rows;
+    // Reuse one fixed-offset strip slot so the dequantized MXFP8 strip stays L2-resident across rounds.
+    const size_t codes_max = align256((size_t) strip_max * (size_t) m.K);
+    uint8_t* w_codes = w_pool;
+    uint8_t* w_scales = w_pool + codes_max;
     for (int r0 = 0; r0 < total; r0 += strip_max) {
         const int strip = std::min(strip_max, total - r0);
-        uint8_t* w_codes = w_pool;
-        uint8_t* w_scales = w_pool + align256((size_t) strip * (size_t) m.K);
-        launch_dequant(m, nullptr, w_codes, w_scales, r0, strip, st);
+        launch_dequant(m, nullptr, w_codes, w_scales, r0, strip, 0, st);
         launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, m.svh, nullptr, y + r0, ld_y, (int) m.K, M, r0, strip, 1, st);
     }
 }
@@ -799,25 +804,35 @@ void run_swiglu_mxfp8_impl(const StqDenseMat& gate, const StqDenseMat& up, const
                        x, x_bf16, gate.suh, up.suh, a_codes, a_scales, K, M);
         check_cuda_mx("stq_prompt_mxfp8_in_gu");
     }
-    const int n_mat = (gate.rate_n == up.rate_n) ? 2 : 1;
-    const int strip_max = max_strip_rows_for(w_pool_bytes, K, n_mat, StqPromptScratch::kStripRows);
+    // Merge untied mixed-rate gate+up into one n_mat=2 strip whenever the pool fits 128 rows of both.
+    int n_mat = 2;
+    int strip_max = max_strip_rows_for(w_pool_bytes, K, 2, StqPromptScratch::kStripRows);
+    if (strip_max < 128) {
+        n_mat = 1;
+        strip_max = max_strip_rows_for(w_pool_bytes, K, 1, StqPromptScratch::kStripRows);
+    }
     if (strip_max < 128) throw std::runtime_error("stq_prompt_mxfp8: gate/up weight strip pool too small");
+    const bool fused = gate.rate_n == up.rate_n;
     const int F = (int) gate.rows;
+    const size_t codes_max = align256((size_t) n_mat * (size_t) strip_max * (size_t) K);
+    uint8_t* w_codes = w_pool;
+    uint8_t* w_scales = w_pool + codes_max;
     for (int f0 = 0; f0 < F; f0 += strip_max) {
         const int strip = std::min(strip_max, F - f0);
         float* g_out = sc.u_gu;
         float* u_out = sc.u_gu + (size_t) M * (size_t) strip;
         if (n_mat == 2) {
-            uint8_t* w_codes = w_pool;
-            uint8_t* w_scales = w_pool + align256(2u * (size_t) strip * (size_t) K);
-            launch_dequant(gate, &up, w_codes, w_scales, f0, strip, st);
+            if (fused) {
+                launch_dequant(gate, &up, w_codes, w_scales, f0, strip, 0, st);
+            } else {
+                launch_dequant(gate, nullptr, w_codes, w_scales, f0, strip, 0, st);
+                launch_dequant(up, nullptr, w_codes, w_scales, f0, strip, 1, st);
+            }
             launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, gate.svh, up.svh, sc.u_gu, strip, K, M, f0, strip, 2, st);
         } else {
-            uint8_t* w_codes = w_pool;
-            uint8_t* w_scales = w_pool + align256((size_t) strip * (size_t) K);
-            launch_dequant(gate, nullptr, w_codes, w_scales, f0, strip, st);
+            launch_dequant(gate, nullptr, w_codes, w_scales, f0, strip, 0, st);
             launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, gate.svh, nullptr, g_out, strip, K, M, f0, strip, 1, st);
-            launch_dequant(up, nullptr, w_codes, w_scales, f0, strip, st);
+            launch_dequant(up, nullptr, w_codes, w_scales, f0, strip, 0, st);
             launch_mx_gemm(a_codes + (size_t) M * (size_t) K, a_scales + (size_t) M * (size_t) (K >> 5),
                            w_codes, w_scales, up.svh, nullptr, u_out, strip, K, M, f0, strip, 1, st);
         }
