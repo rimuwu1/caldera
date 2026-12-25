@@ -109,6 +109,7 @@ public:
 private:
     float* norm(const std::string& name, bool centered, std::string& err);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    bool mapped_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
@@ -134,6 +135,7 @@ private:
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
+    void* embd_host_ = nullptr;              ///< mapped host RAM backing token_embd.weight (null when in VRAM)
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card

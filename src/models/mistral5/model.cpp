@@ -28,6 +28,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <iterator>
 
@@ -374,9 +375,15 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
     }
-    for (const ExpertLayer& el : pack_.experts)
+    if (!std::isfinite(g.clamp) || g.clamp <= 0.f || g.n_expert <= 0 || g.n_latent <= 0 || g.n_ff_exp <= 0)
+        return fail("invalid MXFP4 expert geometry or activation clamp");
+    const uint64_t expert_bytes = pack_.experts_range.size();
+    for (const ExpertLayer& el : pack_.experts) {
         if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
+        if (el.offset > expert_bytes || el.blob_bytes > (expert_bytes - el.offset) / (uint64_t) g.n_expert)
+            return fail("experts.layout: a layer extends past the experts section");
+    }
 
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
     if (req.vision) {
@@ -451,6 +458,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
         core::ExpertTierSpec::Layer lay;
         lay.gu_type = el.gu_type;
         lay.d_type = el.d_type;
+        lay.relu2 = g.clamp;
         lay.offset = el.offset;
         lay.blob_bytes = el.blob_bytes;
         s.layers.push_back(lay);

@@ -222,6 +222,9 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
     const int d_col = lane & 15;
     const int d_r0  = (lane >> 4) * 8;
     const int d = d0 + wn * 16 + d_col;
+    float w_reg[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) w_reg[c] = w[c * N + d];
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
@@ -233,7 +236,7 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
             float s = 0.0f;
 #pragma unroll
             for (int c = 0; c < HC; ++c) {
-                const float x = rv(R[t * D + c * N + d]) * rsc[c] * w[c * N + d];
+                const float x = rv(R[t * D + c * N + d]) * rsc[c] * w_reg[c];
                 s = fmaf(x, sigm(acc[mt][c][i]), s);
             }
             s /= (float)HC;
@@ -299,6 +302,9 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
     const int d_col = lane & 15;
     const int d_half = lane >> 4;
     const int d = d0 + wn * 16 + d_col;
+    float w_reg[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) w_reg[c] = w[c * N + d];
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
@@ -310,7 +316,7 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
             float s = 0.0f;
 #pragma unroll
             for (int c = 0; c < HC; ++c) {
-                const float x = rv(R[t * D + c * N + d]) * rsc[c] * w[c * N + d];
+                const float x = rv(R[t * D + c * N + d]) * rsc[c] * w_reg[c];
                 s = fmaf(x, sigm(acc[mt][c][i]), s);
             }
             s /= (float)HC;
@@ -1472,36 +1478,49 @@ __device__ __forceinline__ float ld_el(const uint16_t* p) { return bfv(*p); }
 __device__ __forceinline__ void st_el(float* p, float v) { *p = v; }
 __device__ __forceinline__ void st_el(uint16_t* p, float v) { *p = bf(v); }
 template <bool TAB, class ST, class DT>
-__global__ void norm_rope_kernel(const ST* __restrict__ src, int64_t s_ld, int64_t s_hs, DT* dst, int64_t d_ld,
+__global__ void norm_rope_kernel(const ST* src, int64_t s_ld, int64_t s_hs, DT* dst, int64_t d_ld,
                                  int64_t d_hs, const float* __restrict__ w, int64_t heads, float eps, int64_t pos0,
                                  float theta_scale, float freq_scale, float corr_low, float corr_high, float ext_factor,
-                                 float mscale, const int32_t* __restrict__ mtab, basalt::kernels::RopeTab rt) {
-    __shared__ float sh[32];
-    __shared__ float row[256];
-    const int64_t r = blockIdx.x, t = r / heads, h = r % heads;
-    const int c = threadIdx.x, cols = blockDim.x;
-    const float x = ld_el(src + t * s_ld + h * s_hs + c);
-    const float s = rsqrtf(block_sum(x * x, sh) / (float) cols + eps);
-    const float y = s * x * w[c];
-    row[c] = y;
-    __syncthreads();
+                                 float mscale, const int32_t* __restrict__ mtab, basalt::kernels::RopeTab rt, int cols,
+                                 unsigned rows) {
+    // Each warp keeps one head in registers (4 heads/block, zero shared memory).
+    // Reduce each group of 32 columns, then combine the eight partials in the same XOR order.
+    const unsigned r = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (r >= rows) return;
+    const int c = threadIdx.x & 31;
+    const int64_t t = r / heads, h = r % heads;
+    const ST* x = src + t * s_ld + h * s_hs;
     DT* o = dst + t * d_ld + h * d_hs;
-    if (c < 32) {
-        const int pair = c;
-        float cs, sn;
-        if (!(TAB && basalt::kernels::rope_tab_cs(rt, basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, cs,
-                                                  sn))) {
-            const float theta_extrap =
-                (float) basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
-            basalt::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
-                                               pair, cs, sn);
-        }
-        const float a = row[pair], b = row[pair + 32];
-        st_el(o + pair, a * cs - b * sn);
-        st_el(o + pair + 32, a * sn + b * cs);
-    } else if (c >= 64) {
-        st_el(o + c, y);
+    float v[8], partial[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int col = i * 32 + c;
+        v[i] = col < cols ? ld_el(x + col) : 0.f;
+        partial[i] = warp_sum(v[i] * v[i]);
     }
+#pragma unroll
+    for (int stride = 4; stride; stride >>= 1)
+#pragma unroll
+        for (int i = 0; i < stride; ++i) partial[i] += partial[i + stride];
+    const float s = rsqrtf(partial[0] / (float) cols + eps);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int col = i * 32 + c;
+        if (col < cols) v[i] = s * v[i] * w[col];
+    }
+    const int pair = c;
+    float cs, sn;
+    if (!(TAB && basalt::kernels::rope_tab_cs(rt, basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, cs,
+                                              sn))) {
+        const float theta_extrap =
+            (float) basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
+        basalt::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                                           pair, cs, sn);
+    }
+    st_el(o + c, v[0] * cs - v[1] * sn);
+    st_el(o + c + 32, v[0] * sn + v[1] * cs);
+#pragma unroll
+    for (int i = 2; i < 8; ++i) if (i * 32 + c < cols) st_el(o + i * 32 + c, v[i]);
 }
 __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -1922,13 +1941,13 @@ void norm_rope_t(const ST* src, int64_t s_ld, int64_t s_hs, DT* dst, int64_t d_l
     const basalt::kernels::RopeTab rt = basalt::kernels::rope_table_for(scaling);
     const unsigned rows = (unsigned) (T * heads);
     if (rt.cos != nullptr)
-        norm_rope_kernel<true, ST, DT><<<rows, (unsigned) dim, 0, (cudaStream_t) stream>>>(
+        norm_rope_kernel<true, ST, DT><<<1 + (rows - 1) / 4, 128, 0, (cudaStream_t) stream>>>(
             src, s_ld, s_hs, dst, d_ld, d_hs, w, heads, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
-            k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt);
+            k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt, (int) dim, rows);
     else
-        norm_rope_kernel<false, ST, DT><<<rows, (unsigned) dim, 0, (cudaStream_t) stream>>>(
+        norm_rope_kernel<false, ST, DT><<<1 + (rows - 1) / 4, 128, 0, (cudaStream_t) stream>>>(
             src, s_ld, s_hs, dst, d_ld, d_hs, w, heads, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
-            k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt);
+            k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt, (int) dim, rows);
     check("norm_rope");
 }
 void norm_rope(const float* src, int64_t s_ld, int64_t s_hs, float* dst, int64_t d_ld, int64_t d_hs, const float* w,

@@ -2,6 +2,7 @@
 // loads the pack into a Mistral5Model.
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/window_segs.hpp"
+#include "basalt/log.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/program/options.hpp"
@@ -73,6 +74,22 @@ public:
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
+    bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
+        const model::FlagRow* row = model::find_flag(name, arch());
+        if (!row || (row->id != model::Flag::kv && row->id != model::Flag::spec)) return false;
+        model::FlagValue value;
+        if (!model::read_flag(*row, arch(), args, value, code)) return true;
+        if (row->id == model::Flag::kv) {
+            o.kv = value.text;
+        } else if (value.number < 0) {
+            basalt::log::error("basalt mistral5", "--spec needs a nonnegative integer");
+            code = 2;
+        } else {
+            o.spec = static_cast<int>(value.number);
+            o.spec_given = true;
+        }
+        return true;
+    }
     // --draft-vocab: the MTP head's tokens
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
         if (row.id != model::Flag::draft_vocab) return false;
