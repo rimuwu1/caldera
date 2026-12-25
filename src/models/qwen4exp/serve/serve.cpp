@@ -209,10 +209,10 @@ void Engine::warm_prompt_path(Session& s) {
     // a pass of `n` tokens: only when its cells fit beside the cache as it is (no expert leaves the cache for them)
     const int64_t cells0 = basalt::core::session_kv_cells(slot_state(0));
     int64_t read_n[2] = {0, 0};
-    int k = 0;
-    const auto pass = [&](int64_t n) {
+    int64_t read_small = 0;
+    const auto pass = [&](int64_t n, int64_t& recorded) {
         while (n > 1024 && slot_room_wanted(0, n) > 0) n -= 256;
-        read_n[k++ & 1] = n;
+        recorded = n;
         if (slot_room_wanted(0, n) > 0) return false;
         std::vector<int32_t> ids((size_t) n);
         uint32_t x = 12345u;
@@ -239,15 +239,15 @@ void Engine::warm_prompt_path(Session& s) {
     // Exercise a short prefill just beyond the default verifier cutoff before READY (#3940).
     const int64_t small = 64 + 2;
     const bool warmed_small = df_on && !mtp_on && !multi_gpu && ver.zero_doorbell() &&
-                              o.short_read < small - 1 && small < n1 && small < n2 && pass(small);
-    const bool a = pass(n1);
-    const bool b = pass(n2);
+                              o.short_read < small - 1 && small < n1 && small < n2 && pass(small, read_small);
+    const bool a = pass(n1, read_n[0]);
+    const bool b = pass(n2, read_n[1]);
     drive.d.usage = usage;
     cudaDeviceSynchronize();
     (void) cudaGetLastError();
     basalt::log::info("basalt serve", "prompt path warmed by %lld and %lld tokens (%s), short warmup %lld (%s) in %.1f s",
                       (long long) read_n[0], (long long) read_n[1], a && b ? "both read" : "one or both skipped",
-                      (long long) small, warmed_small ? "read" : "skipped",
+                      (long long) (warmed_small ? read_small : small), warmed_small ? "read" : "skipped",
                       std::chrono::duration<double>(Clock::now() - t0).count());
 }
 
