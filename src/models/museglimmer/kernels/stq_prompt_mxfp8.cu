@@ -25,22 +25,32 @@ namespace {
 
 namespace bk = basalt::kernels;
 
+#if defined(BASALT_BACKEND_HIP)
+constexpr int kMxBT = 64;
+constexpr int kMxBR = 128;
+constexpr int kMxBK = 128;
+constexpr int kMxNS = 1;
+constexpr int kMxThreads = 256;
+constexpr int kMxStageACodes = kMxBT * kMxBK;                  // 8192 B
+constexpr int kMxStageAScales = kMxBT * 4;                     // 256 B
+constexpr int kMxStageBCodes = kMxBR * kMxBK;                  // 16384 B
+constexpr int kMxStageBScales = kMxBR * 4;                     // 512 B
+constexpr int kMxStageCodes = kMxStageBCodes;
+constexpr int kMxStageABytes = kMxStageACodes + kMxStageAScales; // 8448 B
+constexpr int kMxStageBBytes = kMxStageBCodes + kMxStageBScales; // 16896 B
+constexpr int kMxStageBytes = kMxStageBBytes;
+constexpr int kMxSmemBytes = kMxStageABytes + kMxStageBBytes;    // 25344 B (2 blk/CU on gfx1201!)
+static_assert(kMxSmemBytes >= 32 * 128 * 4 + 2 * 128 * 4, "half-tile epilogue Hadamard staging must fit in K-loop LDS");
+#else
 constexpr int kMxBT = 128;
 constexpr int kMxBR = 128;
 constexpr int kMxBK = 128;
-#if defined(BASALT_BACKEND_HIP)
-constexpr int kMxNS = 1;
-#else
 constexpr int kMxNS = 2;
-#endif
 constexpr int kMxThreads = 256;
 constexpr int kMxStageCodes = kMxBT * kMxBK;                  // 16384 B
 constexpr int kMxStageScales = kMxBT * 4;                     // 512 B (4 UE8M0 per row)
 constexpr int kMxStageBytes = kMxStageCodes + kMxStageScales; // 16896 B
-constexpr int kMxSmemBytes = kMxNS * 2 * kMxStageBytes;       // 33792 B (HIP, 2-half epilogue) / 67584 B (CUDA)
-#if defined(BASALT_BACKEND_HIP)
-static_assert(kMxSmemBytes >= 64 * 128 * 4 + 2 * 128 * 4, "half-tile epilogue Hadamard staging must fit in K-loop LDS");
-#else
+constexpr int kMxSmemBytes = kMxNS * 2 * kMxStageBytes;       // 67584 B (CUDA)
 static_assert(kMxSmemBytes >= 128 * 128 * 4 + 2 * 128 * 4, "epilogue Hadamard staging must fit in K-loop SMEM");
 #endif
 
@@ -378,7 +388,11 @@ struct MxGemmArgs {
     int K, M, row0, strip_rows, n_mat;
 };
 
+#if defined(BASALT_BACKEND_HIP)
+__global__ void __launch_bounds__(kMxThreads, 2) stq_mxfp8_gemm_kernel(const MxGemmArgs a) {
+#else
 __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxGemmArgs a) {
+#endif
     extern __shared__ __align__(1024) uint8_t smem[];
     bk::pdl_wait();
 
@@ -402,6 +416,32 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxG
     const uint8_t* w_codes_m = a.w_codes + ((size_t) m * (size_t) a.strip_rows + (size_t) block_n * kMxBR) * (size_t) a.K;
     const uint8_t* w_scales_m = a.w_scales + ((size_t) m * (size_t) a.strip_rows + (size_t) block_n * kMxBR) * (size_t) ks_stride;
 
+#if defined(BASALT_BACKEND_HIP)
+    auto load_stage_hip = [&](int kt) {
+        uint8_t* as = smem;
+        uint8_t* bs = smem + kMxStageABytes;
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const int idx = tid + s * kMxThreads;
+            const int r = idx >> 3, q = idx & 7;
+            const int tok = min(block_m * kMxBT + r, a.M - 1);
+            cp_async_cg_16(as + sw128(r, q << 4), a_codes_m + (size_t) tok * (size_t) a.K + (size_t) kt * kMxBK + (q << 4));
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int idx = tid + s * kMxThreads;
+            const int r = idx >> 3, q = idx & 7;
+            cp_async_cg_16(bs + sw128(r, q << 4), w_codes_m + (size_t) r * (size_t) a.K + (size_t) kt * kMxBK + (q << 4));
+        }
+        if (tid < kMxBT) {
+            const int tok = min(block_m * kMxBT + tid, a.M - 1);
+            cp_async_ca_4(as + kMxStageACodes + tid * 4, a_scales_m + (size_t) tok * (size_t) ks_stride + (size_t) kt * 4);
+        } else if (tid < kMxBT + kMxBR) {
+            const int r = tid - kMxBT;
+            cp_async_ca_4(bs + kMxStageBCodes + r * 4, w_scales_m + (size_t) r * (size_t) ks_stride + (size_t) kt * 4);
+        }
+    };
+#else
     auto load_stage = [&](int stage, int kt) {
         uint8_t* as = smem + stage * kMxStageBytes;
         uint8_t* bs = smem + kMxNS * kMxStageBytes + stage * kMxStageBytes;
@@ -421,77 +461,79 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxG
             cp_async_ca_4(bs + kMxStageCodes + r * 4, w_scales_m + (size_t) r * (size_t) ks_stride + (size_t) kt * 4);
         }
     };
+#endif
 
 #if defined(BASALT_HIP_GFX12)
-    // Native RDNA4 (gfx12) 16x16x16 FP8 WMMA: 0 shuffles in K-loop, 2x fewer WMMAs, full 16x16 tiles.
-    // Per warp: 4 token tiles (64 tok) x 2 weight-row tiles (32 rows).
+    // Native RDNA4 (gfx12) 16x16x16 FP8 WMMA, 64x128 tile (25.3 KiB LDS -> 2 blocks/CU).
+    // Per warp: 2 token tiles (32 tok) x 2 weight-row tiles (32 rows) = 32 VGPR acc (0 spills, high occupancy!).
     const int l_r = lane & 15, l_h = lane >> 4;
-    basalt::gpu::wmma_v8f32 acc[4][2];
+    basalt::gpu::wmma_v8f32 acc[2][2];
 #pragma unroll
-    for (int mt = 0; mt < 4; ++mt) {
+    for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) acc[mt][nt] = {0, 0, 0, 0, 0, 0, 0, 0};
     }
 
 #pragma unroll 1
     for (int kt = 0; kt < nkt; ++kt) {
-        load_stage(0, kt);
+        load_stage_hip(kt);
         __syncthreads();
         const uint8_t* as = smem;
-        const uint8_t* bs = smem + kMxNS * kMxStageBytes;
-        const uint32_t* asc = reinterpret_cast<const uint32_t*>(as + kMxStageCodes);
-        const uint32_t* bsc = reinterpret_cast<const uint32_t*>(bs + kMxStageCodes);
+        const uint8_t* bs = smem + kMxStageABytes;
+        const uint32_t* asc = reinterpret_cast<const uint32_t*>(as + kMxStageACodes);
+        const uint32_t* bsc = reinterpret_cast<const uint32_t*>(bs + kMxStageBCodes);
 
         const uint32_t sfb_u0 = bsc[warp_n * 32 + l_r];
         const uint32_t sfb_u1 = bsc[warp_n * 32 + 16 + l_r];
 
-        auto step = [&]<int KS>() {
-            const float sb0 = ue8m0_to_f32((sfb_u0 >> (KS * 8)) & 0xFFu);
-            const float sb1 = ue8m0_to_f32((sfb_u1 >> (KS * 8)) & 0xFFu);
-            const int kb0 = KS * 32 + 8 * l_h;
+#pragma unroll 1
+        for (int ks = 0; ks < 4; ++ks) {
+            const int shift = ks * 8;
+            const int kb0 = ks * 32 + 8 * l_h;
             const int kb1 = kb0 + 16;
-            basalt::gpu::wmma_v2i32 va0[4], va1[4];
-#pragma unroll
-            for (int mt = 0; mt < 4; ++mt) {
-                const int tok_r = warp_m * 64 + mt * 16 + l_r;
-                const uint2 u0 = *reinterpret_cast<const uint2*>(as + sw128(tok_r, kb0));
-                const uint2 u1 = *reinterpret_cast<const uint2*>(as + sw128(tok_r, kb1));
-                va0[mt] = {(int) u0.x, (int) u0.y};
-                va1[mt] = {(int) u1.x, (int) u1.y};
-            }
             const int wr0 = warp_n * 32 + l_r;
             const int wr1 = wr0 + 16;
-            const uint2 v0_0 = *reinterpret_cast<const uint2*>(bs + sw128(wr0, kb0));
-            const uint2 v0_1 = *reinterpret_cast<const uint2*>(bs + sw128(wr0, kb1));
-            const uint2 v1_0 = *reinterpret_cast<const uint2*>(bs + sw128(wr1, kb0));
-            const uint2 v1_1 = *reinterpret_cast<const uint2*>(bs + sw128(wr1, kb1));
-            const basalt::gpu::wmma_v2i32 vb0_0 = {(int) v0_0.x, (int) v0_0.y};
-            const basalt::gpu::wmma_v2i32 vb0_1 = {(int) v0_1.x, (int) v0_1.y};
-            const basalt::gpu::wmma_v2i32 vb1_0 = {(int) v1_0.x, (int) v1_0.y};
-            const basalt::gpu::wmma_v2i32 vb1_1 = {(int) v1_1.x, (int) v1_1.y};
+            {
+                const int eb0 = (int) ((sfb_u0 >> shift) & 0xFFu) - 254;
+                const uint2 v0 = *reinterpret_cast<const uint2*>(bs + sw128(wr0, kb0));
+                const uint2 v1 = *reinterpret_cast<const uint2*>(bs + sw128(wr0, kb1));
+                const basalt::gpu::wmma_v2i32 vb0 = {(int) v0.x, (int) v0.y};
+                const basalt::gpu::wmma_v2i32 vb1 = {(int) v1.x, (int) v1.y};
 #pragma unroll
-            for (int mt = 0; mt < 4; ++mt) {
-                float sa[8];
-                const int abase = warp_m * 64 + mt * 16 + 8 * l_h;
+                for (int mt = 0; mt < 2; ++mt) {
+                    const int tok_r = warp_m * 32 + mt * 16 + l_r;
+                    const uint2 u0 = *reinterpret_cast<const uint2*>(as + sw128(tok_r, kb0));
+                    const uint2 u1 = *reinterpret_cast<const uint2*>(as + sw128(tok_r, kb1));
+                    basalt::gpu::wmma_v8f32 d = {0, 0, 0, 0, 0, 0, 0, 0};
+                    d = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12({(int) u0.x, (int) u0.y}, vb0, d);
+                    d = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12({(int) u1.x, (int) u1.y}, vb1, d);
+                    const int abase = warp_m * 32 + mt * 16 + 8 * l_h;
 #pragma unroll
-                for (int r = 0; r < 8; ++r) sa[r] = ue8m0_to_f32((asc[abase + r] >> (KS * 8)) & 0xFFu);
-                basalt::gpu::wmma_v8f32 d0 = {0, 0, 0, 0, 0, 0, 0, 0};
-                basalt::gpu::wmma_v8f32 d1 = {0, 0, 0, 0, 0, 0, 0, 0};
-                d0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(va0[mt], vb0_0, d0);
-                d0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(va1[mt], vb0_1, d0);
-                d1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(va0[mt], vb1_0, d1);
-                d1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(va1[mt], vb1_1, d1);
-#pragma unroll
-                for (int r = 0; r < 8; ++r) {
-                    acc[mt][0][r] = fmaf(d0[r], sa[r] * sb0, acc[mt][0][r]);
-                    acc[mt][1][r] = fmaf(d1[r], sa[r] * sb1, acc[mt][1][r]);
+                    for (int r = 0; r < 8; ++r)
+                        acc[mt][0][r] += __builtin_amdgcn_ldexpf(d[r], (int) ((asc[abase + r] >> shift) & 0xFFu) + eb0);
                 }
             }
-        };
-        step.template operator()<0>();
-        step.template operator()<1>();
-        step.template operator()<2>();
-        step.template operator()<3>();
+            {
+                const int eb1 = (int) ((sfb_u1 >> shift) & 0xFFu) - 254;
+                const uint2 v0 = *reinterpret_cast<const uint2*>(bs + sw128(wr1, kb0));
+                const uint2 v1 = *reinterpret_cast<const uint2*>(bs + sw128(wr1, kb1));
+                const basalt::gpu::wmma_v2i32 vb0 = {(int) v0.x, (int) v0.y};
+                const basalt::gpu::wmma_v2i32 vb1 = {(int) v1.x, (int) v1.y};
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    const int tok_r = warp_m * 32 + mt * 16 + l_r;
+                    const uint2 u0 = *reinterpret_cast<const uint2*>(as + sw128(tok_r, kb0));
+                    const uint2 u1 = *reinterpret_cast<const uint2*>(as + sw128(tok_r, kb1));
+                    basalt::gpu::wmma_v8f32 d = {0, 0, 0, 0, 0, 0, 0, 0};
+                    d = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12({(int) u0.x, (int) u0.y}, vb0, d);
+                    d = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12({(int) u1.x, (int) u1.y}, vb1, d);
+                    const int abase = warp_m * 32 + mt * 16 + 8 * l_h;
+#pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                        acc[mt][1][r] += __builtin_amdgcn_ldexpf(d[r], (int) ((asc[abase + r] >> shift) & 0xFFu) + eb1);
+                }
+            }
+        }
         __syncthreads();
     }
 
@@ -503,14 +545,14 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxG
     float* om = a.out + (size_t) m * (size_t) a.M * (size_t) a.ld_y;
     const int col_out = block_n * 128 + i128;
     float* out_sm = reinterpret_cast<float*>(smem);
-    float* fw_sm = reinterpret_cast<float*>(smem + 64 * 128 * sizeof(float));
+    float* fw_sm = reinterpret_cast<float*>(smem + 32 * 128 * sizeof(float));
     float* my_fw = fw_sm + grp * 128;
     for (int half = 0; half < 2; ++half) {
         if (warp_m == half) {
             const int lr0 = warp_n * 32 + l_r;
             const int lr1 = lr0 + 16;
 #pragma unroll
-            for (int mt = 0; mt < 4; ++mt) {
+            for (int mt = 0; mt < 2; ++mt) {
                 const int lt_base = mt * 16 + 8 * l_h;
 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
@@ -520,21 +562,23 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxG
             }
         }
         __syncthreads();
-        const int base_t = half * 64;
-        const int lim = min(64, max(0, a.M - (block_m * kMxBT + base_t)));
+        const int base_t = half * 32;
+        const int lim = min(32, max(0, a.M - (block_m * kMxBT + base_t)));
         const int n_it = (lim + 1) >> 1;
         for (int it = 0; it < n_it; ++it) {
             const int lt = 2 * it + grp;
             float v = out_sm[lt * 128 + i128];
             if (svh_m) v = fwht128(v, my_fw, i128) * sv;
-            const int gt = block_m * 128 + base_t + lt;
+            const int gt = block_m * kMxBT + base_t + lt;
             if (gt < a.M) om[(size_t) gt * (size_t) a.ld_y + (size_t) col_out] = v;
         }
         __syncthreads();
     }
 #else
+#if defined(BASALT_BACKEND_HIP)
+    float acc[2][4][4] = {};
+#else
     float acc[4][4][4] = {};
-#if !defined(BASALT_BACKEND_HIP)
     if (nkt > 0) {
         load_stage(0, 0);
         cp_async_commit();
@@ -544,9 +588,14 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxG
 #pragma unroll 1
     for (int kt = 0; kt < nkt; ++kt) {
 #if defined(BASALT_BACKEND_HIP)
-        load_stage(0, kt);
+        load_stage_hip(kt);
         __syncthreads();
-        const int st = 0;
+        const uint8_t* as = smem;
+        const uint8_t* bs = smem + kMxStageABytes;
+        const uint32_t* asc = reinterpret_cast<const uint32_t*>(as + kMxStageACodes);
+        const uint32_t* bsc = reinterpret_cast<const uint32_t*>(bs + kMxStageBCodes);
+        constexpr int kMt = 2;
+        constexpr int kWmStride = 32;
 #else
         const bool has_next = kt + 1 < nkt;
         if (has_next) {
@@ -559,24 +608,26 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxG
         __syncthreads();
 
         const int st = kt & 1;
-#endif
         const uint8_t* as = smem + st * kMxStageBytes;
         const uint8_t* bs = smem + kMxNS * kMxStageBytes + st * kMxStageBytes;
         const uint32_t* asc = reinterpret_cast<const uint32_t*>(as + kMxStageCodes);
         const uint32_t* bsc = reinterpret_cast<const uint32_t*>(bs + kMxStageCodes);
+        constexpr int kMt = 4;
+        constexpr int kWmStride = 64;
+#endif
 
-        unsigned sfa[4], sfb[4];
+        unsigned sfa[kMt], sfb[4];
 #pragma unroll
-        for (int mt = 0; mt < 4; ++mt) sfa[mt] = asc[warp_m * 64 + mt * 16 + sfa_row];
+        for (int mt = 0; mt < kMt; ++mt) sfa[mt] = asc[warp_m * kWmStride + mt * 16 + sfa_row];
 #pragma unroll
         for (int r = 0; r < 4; ++r) sfb[r] = bsc[warp_n * 32 + r * 8 + group];
 
         auto step = [&]<int KS>() {
-            unsigned af[4][4];
+            unsigned af[kMt][4];
 #pragma unroll
-            for (int mt = 0; mt < 4; ++mt) {
+            for (int mt = 0; mt < kMt; ++mt) {
                 ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
-                      as + sw128(warp_m * 64 + mt * 16 + a_row, KS * 32 + a_col));
+                      as + sw128(warp_m * kWmStride + mt * 16 + a_row, KS * 32 + a_col));
             }
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
@@ -584,7 +635,7 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxG
                 const unsigned b0 = *reinterpret_cast<const uint32_t*>(bs + sw128(sr, KS * 32 + 4 * tig));
                 const unsigned b1 = *reinterpret_cast<const uint32_t*>(bs + sw128(sr, KS * 32 + 16 + 4 * tig));
 #pragma unroll
-                for (int mt = 0; mt < 4; ++mt) mma_mxfp8<KS>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
+                for (int mt = 0; mt < kMt; ++mt) mma_mxfp8<KS>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
             }
         };
         step.template operator()<0>();
@@ -605,12 +656,12 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxG
     const int col_out = block_n * 128 + i128;
 #if defined(BASALT_BACKEND_HIP)
     float* out_sm = reinterpret_cast<float*>(smem);
-    float* fw_sm = reinterpret_cast<float*>(smem + 64 * 128 * sizeof(float));
+    float* fw_sm = reinterpret_cast<float*>(smem + 32 * 128 * sizeof(float));
     float* my_fw = fw_sm + grp * 128;
     for (int half = 0; half < 2; ++half) {
         if (warp_m == half) {
 #pragma unroll
-            for (int mt = 0; mt < 4; ++mt) {
+            for (int mt = 0; mt < 2; ++mt) {
                 const int lt0 = mt * 16 + group;
                 const int lt1 = lt0 + 8;
 #pragma unroll
@@ -624,14 +675,14 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxG
             }
         }
         __syncthreads();
-        const int base_t = half * 64;
-        const int lim = min(64, max(0, a.M - (block_m * kMxBT + base_t)));
+        const int base_t = half * 32;
+        const int lim = min(32, max(0, a.M - (block_m * kMxBT + base_t)));
         const int n_it = (lim + 1) >> 1;
         for (int it = 0; it < n_it; ++it) {
             const int lt = 2 * it + grp;
             float v = out_sm[lt * 128 + i128];
             if (svh_m) v = fwht128(v, my_fw, i128) * sv;
-            const int gt = block_m * 128 + base_t + lt;
+            const int gt = block_m * kMxBT + base_t + lt;
             if (gt < a.M) om[(size_t) gt * (size_t) a.ld_y + (size_t) col_out] = v;
         }
         __syncthreads();
