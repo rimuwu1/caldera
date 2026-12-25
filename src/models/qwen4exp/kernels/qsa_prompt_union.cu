@@ -1134,7 +1134,13 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
                     }
                     res = make_uint4(out[0], out[1], out[2], out[3]);
                 }
-                *reinterpret_cast<uint4*>(s.c.dec + row * 256 + swz(row, d)) = res;
+                if (key) {
+                    *reinterpret_cast<uint4*>(s.c.dec + row * 256 + swz(row, d)) = res;
+                } else {
+                    const uint16_t* oh = reinterpret_cast<const uint16_t*>(&res);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) s.c.dec[(d + j) * N + row] = oh[j];
+                }
             }
         } else {
             const uint16_t* pool = key ? kh : vh;
@@ -1142,9 +1148,17 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
             for (int i = t; i < N * 32; i += UTHREADS_GFX12) {
                 const int row = i >> 5, d = (i & 31) << 3;
                 const long long r = s.rows[row];
-                uint16_t* dst = base + row * 256 + swz(row, d);
-                if (r >= 0) cp16(dst, pool + (size_t) r * 256 + d);
-                else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+                if (key) {
+                    uint16_t* dst = base + row * 256 + swz(row, d);
+                    if (r >= 0) cp16(dst, pool + (size_t) r * 256 + d);
+                    else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+                } else {
+                    const uint4 val = (r >= 0) ? *reinterpret_cast<const uint4*>(pool + (size_t) r * 256 + d)
+                                               : make_uint4(0, 0, 0, 0);
+                    const uint16_t* oh = reinterpret_cast<const uint16_t*>(&val);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) base[(d + j) * N + row] = oh[j];
+                }
             }
         }
     };
@@ -1319,14 +1333,8 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
             const int d = n * 16 + l_col;
 #pragma unroll
             for (int k = 0; k < N / 16; ++k) {
-                uint16_t vh[8];
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const int r = k * 16 + l_half * 8 + i;
-                    vh[i] = vs[r * 256 + swz(r, d)];
-                }
-                wmma_v8f16 vf;
-                __builtin_memcpy(&vf, vh, 16);
+                const int r0 = k * 16 + l_half * 8;
+                const wmma_v8f16 vf = *reinterpret_cast<const wmma_v8f16*>(vs + d * N + r0);
                 acc[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vf, pf[k], acc[n]);
             }
         }
