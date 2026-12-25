@@ -189,6 +189,9 @@ struct AttnPrompt {
     KvType kv_type = KvType::F16;
     SegKv kv;
     float* out = nullptr;                ///< [rows][n_head][hd]
+    void* stage_k = nullptr;             ///< optional global KV FP16 staging plane (K)
+    void* stage_v = nullptr;             ///< optional global KV FP16 staging plane (V)
+    size_t stage_bytes = 0;              ///< capacity in bytes of each staging plane
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 

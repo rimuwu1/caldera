@@ -104,6 +104,9 @@ private:
     int32_t* cpos_h_ = nullptr;                                 // (pinned staging)
     cudaEvent_t pace_[2] = {};         // a paced chunk's last two slices
     cudaStream_t beside_ = nullptr;
+    void* stage_k_ = nullptr;          // lazy reusable FP16 staging plane (K) for long global N4 prompts
+    void* stage_v_ = nullptr;          // lazy reusable FP16 staging plane (V) for long global N4 prompts
+    size_t stage_bytes_ = 0;
 };
 
 }  // namespace basalt::models::museglimmer

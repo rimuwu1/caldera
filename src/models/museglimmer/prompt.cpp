@@ -104,6 +104,8 @@ PromptPath::~PromptPath() {
     if (io_h_) cudaFreeHost(io_h_);
     if (cpos_h_) cudaFreeHost(cpos_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
+    if (stage_k_) cudaFree(stage_k_);
+    if (stage_v_) cudaFree(stage_v_);
     if (base_) cudaFree(base_);
 }
 
@@ -158,6 +160,12 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
 }
 
 void PromptPath::park() {
+    if (stage_k_ || stage_v_) {
+        cudaDeviceSynchronize();
+        if (stage_k_) { cudaFree(stage_k_); stage_k_ = nullptr; }
+        if (stage_v_) { cudaFree(stage_v_); stage_v_ = nullptr; }
+        stage_bytes_ = 0;
+    }
     if (!base_) return;
     cudaDeviceSynchronize();   // every chunk's stream has finished with them
     cudaFree(base_);
@@ -278,6 +286,39 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
+        if (s.window == 0 && a.kv_type == KvType::N4) {
+            const size_t cell_bytes = (size_t) s.n_kv * (size_t) s.hd * sizeof(uint16_t);
+            const size_t need_cells = (size_t) std::min<int64_t>(a.kv.cap, pos0 + rows);
+            const size_t need_bytes = need_cells * cell_bytes;
+            const size_t dead_bytes = (size_t) kChunk * E * sizeof(float);
+            if (need_bytes <= dead_bytes) {
+                a.stage_k = tmp_;
+                a.stage_v = mlp_;
+                a.stage_bytes = dead_bytes;
+            } else if (need_cells <= 262144u) {
+                const size_t rounded = ((need_cells + 32767u) & ~(size_t) 32767u);
+                const size_t target_bytes = std::min<size_t>(rounded, 262144u) * cell_bytes;
+                if (target_bytes > stage_bytes_) {
+                    cudaStreamSynchronize(st);
+                    if (stage_k_) { cudaFree(stage_k_); stage_k_ = nullptr; }
+                    if (stage_v_) { cudaFree(stage_v_); stage_v_ = nullptr; }
+                    stage_bytes_ = 0;
+                    if (cudaMalloc(&stage_k_, target_bytes) == cudaSuccess &&
+                        cudaMalloc(&stage_v_, target_bytes) == cudaSuccess) {
+                        stage_bytes_ = target_bytes;
+                    } else {
+                        (void) cudaGetLastError();
+                        if (stage_k_) { cudaFree(stage_k_); stage_k_ = nullptr; }
+                        if (stage_v_) { cudaFree(stage_v_); stage_v_ = nullptr; }
+                    }
+                }
+                if (stage_k_ && stage_v_ && need_bytes <= stage_bytes_) {
+                    a.stage_k = stage_k_;
+                    a.stage_v = stage_v_;
+                    a.stage_bytes = stage_bytes_;
+                }
+            }
+        }
         attn_prompt(a, rows, st);
         if (w.stq_o.blob) {
             stq_prompt_gemm(dense_of(w.stq_o), att_, false, tmp_, E, rows, stq_, st);

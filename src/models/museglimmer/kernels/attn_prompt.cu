@@ -279,16 +279,28 @@ __global__ void __launch_bounds__(kHipThreads, 2) attn_prompt_hip_kernel(const P
 
         float mx = -INFINITY;
 #if defined(__gfx1200__) || defined(__gfx1201__)
+        const bool need_mask = (tile * kHipKeys + kHipKeys - 1 > (int) a.pos0 + first) ||
+                               (W > 0 && tile * kHipKeys < kmax - W + 1);
 #pragma unroll
         for (int sb = 0; sb < kHipSub; ++sb) {
-            const int ki0 = sb * 16 + half * 8;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int key = tile * kHipKeys + ki0 + i;
-                const bool ok = key >= rlo && key <= rhi;
-                s[sb][i] = ok ? s[sb][i] * kLog2e : -INFINITY;
-                mx = fmaxf(mx, s[sb][i]);
+            for (int i = 0; i < 8; ++i) s[sb][i] *= kLog2e;
+        }
+        if (need_mask) {
+#pragma unroll
+            for (int sb = 0; sb < kHipSub; ++sb) {
+                const int ki0 = sb * 16 + half * 8;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int key = tile * kHipKeys + ki0 + i;
+                    if (key < rlo || key > rhi) s[sb][i] = -INFINITY;
+                }
             }
+        }
+#pragma unroll
+        for (int sb = 0; sb < kHipSub; ++sb) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) mx = fmaxf(mx, s[sb][i]);
         }
         mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 16));
         const bool active = mx != -INFINITY;
@@ -515,6 +527,26 @@ void launch_hip(PromptArgsHip a, int rows, int G, cudaStream_t st) {
     const auto kernel = attn_prompt_hip_kernel<KF>;
     (void) cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kHipSmemBytes);
     bk::launch_pdl(kernel, grid, dim3(kHipThreads), kHipSmemBytes, st, a, rows);
+}
+
+// Decode one global NVFP4 cache [0..cells-1] into contiguous [cells][n_kv][HD] FP16 planes once per layer.
+__global__ void stage_kv_n4_to_fp16_hip_kernel(const uint8_t* __restrict__ k_in, int64_t k_cs,
+                                               const uint8_t* __restrict__ v_in, int64_t v_cs,
+                                               __half* __restrict__ k_out, __half* __restrict__ v_out,
+                                               int cells, int n_kv) {
+    const int64_t idx = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    const int g8 = (int) (idx & 15);
+    const int64_t ch = idx >> 4;
+    if (ch >= (int64_t) cells * n_kv) return;
+    const int64_t cell = ch / n_kv;
+    const int h = (int) (ch - cell * n_kv);
+    const bool is_v = blockIdx.y != 0;
+    const uint8_t* src = (is_v ? v_in : k_in) + cell * (is_v ? v_cs : k_cs);
+    __half* dst = (is_v ? v_out : k_out) + ch * HD + 8 * g8;
+    constexpr int kRowB = HD / 2;
+    const uint32_t codes = *reinterpret_cast<const uint32_t*>(src + h * kRowB + 4 * g8);
+    const uint8_t sc = src[n_kv * kRowB + h * (HD / kKvGroup4) + (g8 >> 1)];
+    *reinterpret_cast<uint4*>(dst) = kv4_decode8(codes, sc);
 }
 #else
 __device__ __forceinline__ float ex2(float x) {
@@ -1032,7 +1064,23 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
         p.sh.n_kv * (HD / kKvGroup) * 2 > 16 || p.sh.n_kv * (HD / kKvGroup4) > 16)
         throw std::invalid_argument("museglimmer attn_prompt: unsupported shape");
     PromptArgsHip a{p.q, p.pos0, p.gate, p.ld_gate, p.sh, p.kv, p.out, 0, 0, 0, 0};
-    if (p.kv_type == KvType::F16) launch_hip<F16>(a, rows, G, st);
+    const int64_t stage_cells = std::min<int64_t>(p.kv.cap, p.pos0 + rows);
+    const size_t plane_bytes = (size_t) stage_cells * (size_t) p.sh.n_kv * HD * sizeof(__half);
+    if (p.sh.window == 0 && p.kv_type == KvType::N4 && stage_cells > 0 &&
+        p.stage_k != nullptr && p.stage_v != nullptr && plane_bytes <= p.stage_bytes) {
+        const int64_t cb = kv_cell_bytes(KvType::N4, p.sh.n_kv, HD);
+        const int64_t k_cs = p.kv.cs ? p.kv.cs : cb;
+        const int64_t v_cs = p.kv.vcs ? p.kv.vcs : cb;
+        const int64_t items = stage_cells * (int64_t) p.sh.n_kv * 16;
+        const dim3 sg((unsigned) ((items + 255) / 256), 2u);
+        stage_kv_n4_to_fp16_hip_kernel<<<sg, 256, 0, st>>>(
+            static_cast<const uint8_t*>(p.kv.k), k_cs, static_cast<const uint8_t*>(p.kv.v), v_cs,
+            static_cast<__half*>(p.stage_k), static_cast<__half*>(p.stage_v), (int) stage_cells, p.sh.n_kv);
+        a.kv.k = p.stage_k;
+        a.kv.v = p.stage_v;
+        a.kv.cs = a.kv.vcs = (int64_t) p.sh.n_kv * HD * sizeof(__half);
+        launch_hip<F16>(a, rows, G, st);
+    } else if (p.kv_type == KvType::F16) launch_hip<F16>(a, rows, G, st);
     else if (p.kv_type == KvType::I8) launch_hip<I8>(a, rows, G, st);
     else if (p.kv_type == KvType::N4) launch_hip<N4>(a, rows, G, st);
     else launch_hip<F8>(a, rows, G, st);
