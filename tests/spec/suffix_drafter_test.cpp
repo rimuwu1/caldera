@@ -324,6 +324,19 @@ void unit_tests() {
             const int k = d.propose_series(gen.size(), 8, out, bytes, piece, true);
             check(k == 8 && out[2] == 42, "propose_series follows unambiguous prompt number list");
         }
+        // 4) Split-digit carry width growth (97, 98, 99 -> 100) does not fall through to "910"
+        {
+            SuffixDrafter d;
+            const std::vector<int32_t> doc = {
+                108, 109, 9, 7, 102, 103, 101, 104, 105,
+                108, 109, 9, 8, 102, 103, 101, 104, 105,
+                108, 109, 9, 9, 102, 103, 101, 104, 105,
+            };
+            d.append(doc.data(), doc.size());
+            int32_t out[18] = {};
+            const int k = d.propose_series(doc.size(), 18, out, bytes, piece, false);
+            check(k == 0, "propose_series digit_run stops on width-growth carry 99->100");
+        }
     }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }

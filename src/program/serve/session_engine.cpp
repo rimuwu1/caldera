@@ -1386,7 +1386,7 @@ public:
                 if (sk >= basalt::spec::SuffixDrafter::LONG_ORDER && (n_draft_ == 0 || sbuf_[0] == drafts_[0])) {
                     T = sk + 1;
                     from_sfx = true;
-                    sfx_match = 0;
+                    sfx_match = -1;
                     return;
                 }
             }

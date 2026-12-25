@@ -276,7 +276,7 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
         if (next < 0 || next > 999999999) return 0;
         char digits[9];
         const auto r = std::to_chars(digits, digits + sizeof digits, next);
-        if (r.ptr - digits != width) return 0;
+        if (r.ptr - digits != width) return r.ptr - digits > width ? -1 : 0;
         const int count = std::min(cap - k, (int) (last - col));
         for (int i = 0; i < count; ++i) {
             const int32_t id = piece({digits + (col - first) + i, 1});
@@ -300,6 +300,7 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
             const int32_t* col = end - stride + k % stride;
             int32_t id = -1;
             const int digits = digit_run(col, stride, k);
+            if (digits < 0) break;
             if (digits > 0) {
                 k += digits - 1;
                 continue;
