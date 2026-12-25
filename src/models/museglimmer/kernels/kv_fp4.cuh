@@ -45,22 +45,33 @@ __device__ __forceinline__ float kv4_value(uint32_t code) {
 
 /// Eight channels from four code bytes (channel 2i in byte i's low nibble) and their group's scale byte, as four fp16 pairs.
 __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code) {
+#if defined(BASALT_BACKEND_HIP)
+    const __half sc_h = __half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_code, __NV_E4M3));
+    const __half2 sc2 = __halves2half2(sc_h, sc_h);
+    const uint32_t lo_nib = codes & 0x07070707u;
+    const uint32_t hi_nib = (codes >> 4) & 0x07070707u;
+    const uint32_t lo_hiB = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, lo_nib) | ((codes & 0x08080808u) << 4);
+    const uint32_t hi_hiB = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, hi_nib) | (((codes >> 4) & 0x08080808u) << 4);
+    const uint32_t q0 = ((lo_hiB & 0x000000FFu) << 8)  | ((hi_hiB & 0x000000FFu) << 24);
+    const uint32_t q1 = ((lo_hiB & 0x0000FF00u)     )  | ((hi_hiB & 0x0000FF00u) << 16);
+    const uint32_t q2 = ((lo_hiB & 0x00FF0000u) >> 8)  | ((hi_hiB & 0x00FF0000u) << 8);
+    const uint32_t q3 = ((lo_hiB & 0xFF000000u) >> 16) | ((hi_hiB & 0xFF000000u)     );
+    const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&q0), sc2);
+    const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&q1), sc2);
+    const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&q2), sc2);
+    const __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&q3), sc2);
+    return make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+                      *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+#else
     const float s = kv4_scale_value(scale_code);
     __half2 h[4];
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
         const uint32_t b = (codes >> (8 * e)) & 0xffu;
-        __half2 p = __floats2half2_rn(kv4_value(b & 15u) * s, kv4_value(b >> 4) * s);
-#ifdef BASALT_BACKEND_HIP
-        // Preserve the E2M1 sign bit on -0.0 (code 8) so decoded fp16 bits match host dequantization.
-        uint32_t u;
-        __builtin_memcpy(&u, &p, 4);
-        u |= ((b & 8u) << 12) | ((b & 0x80u) << 24);
-        __builtin_memcpy(&p, &u, 4);
-#endif
-        h[e] = p;
+        h[e] = __floats2half2_rn(kv4_value(b & 15u) * s, kv4_value(b >> 4) * s);
     }
     return *reinterpret_cast<uint4*>(h);
+#endif
 }
 
 }  // namespace basalt::models::museglimmer
