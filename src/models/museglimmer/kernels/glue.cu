@@ -5,6 +5,9 @@
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
+#if defined(BASALT_BACKEND_HIP)
+#include "basalt/gpu/hip_mma.cuh"
+#endif
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -296,6 +299,204 @@ void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mul
     if (rows <= 0) return;
     bk::launch_pdl(softcap_kernel, dim3(64, (unsigned) rows), dim3(256), 0, (cudaStream_t) stream, in, ld_in, n, mult, cap, out);
     check("softcap_rows");
+}
+
+#if defined(BASALT_BACKEND_HIP)
+namespace {
+// Tile: BM=64 tokens x BN=64 output cols x BK=32 K, 256 threads (8 warps: 2 token halves x 4 col quarters).
+// Each warp computes 2x1 WMMA tiles (32 tok x 16 cols) using native gfx12 BF16 WMMA with 0 shuffles in K-loop.
+__global__ void __launch_bounds__(256) bf16_gemm_scaled_gfx12_kernel(
+    int M, int N, int K, const float* __restrict__ scale_ptr,
+    const uint16_t* __restrict__ w, const uint16_t* __restrict__ act,
+    float* __restrict__ y, int64_t ld) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr int BM = 64, BN = 64, BK = 32;
+    alignas(16) __shared__ uint16_t as[BM][BK];  // 4 KiB
+    alignas(16) __shared__ uint16_t bs[BN][BK];  // 4 KiB
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int wm = warp >> 2, wn = warp & 3;
+    const int l_r = lane & 15, l_h = lane >> 4;
+    const int m0 = (int) blockIdx.y * BM;
+    const int n0 = (int) blockIdx.x * BN;
+    const int lr = tid >> 2, lc = (tid & 3) * 8;  // 64 rows x 4 uint4s = 256 threads
+
+    basalt::gpu::wmma_v8f32 acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    basalt::gpu::wmma_v8f32 acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const uint4 z = {0, 0, 0, 0};
+        const int ga = m0 + lr, gb = n0 + lr;
+        const bool ok_k = (k0 + lc + 7) < K;
+        uint4 va_ld = z, vb_ld = z;
+        if (ga < M && ok_k) va_ld = *reinterpret_cast<const uint4*>(act + (size_t) ga * (size_t) K + (size_t) (k0 + lc));
+        else if (ga < M) {
+            uint16_t tmp[8] = {};
+            for (int i = 0; i < 8; ++i)
+                if (k0 + lc + i < K) tmp[i] = act[(size_t) ga * (size_t) K + (size_t) (k0 + lc + i)];
+            __builtin_memcpy(&va_ld, tmp, 16);
+        }
+        if (gb < N && ok_k) vb_ld = *reinterpret_cast<const uint4*>(w + (size_t) gb * (size_t) K + (size_t) (k0 + lc));
+        else if (gb < N) {
+            uint16_t tmp[8] = {};
+            for (int i = 0; i < 8; ++i)
+                if (k0 + lc + i < K) tmp[i] = w[(size_t) gb * (size_t) K + (size_t) (k0 + lc + i)];
+            __builtin_memcpy(&vb_ld, tmp, 16);
+        }
+        *reinterpret_cast<uint4*>(&as[lr][lc]) = va_ld;
+        *reinterpret_cast<uint4*>(&bs[lr][lc]) = vb_ld;
+        __syncthreads();
+
+#pragma unroll
+        for (int ks = 0; ks < BK; ks += 16) {
+            const int kb = ks + 8 * l_h;
+            const uint4 a0u = *reinterpret_cast<const uint4*>(&as[wm * 32 + l_r][kb]);
+            const uint4 a1u = *reinterpret_cast<const uint4*>(&as[wm * 32 + 16 + l_r][kb]);
+            const uint4 b0u = *reinterpret_cast<const uint4*>(&bs[wn * 16 + l_r][kb]);
+            basalt::gpu::wmma_v8bf16 va0, va1, vb0;
+            __builtin_memcpy(&va0, &a0u, 16);
+            __builtin_memcpy(&va1, &a1u, 16);
+            __builtin_memcpy(&vb0, &b0u, 16);
+            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(va0, vb0, acc0);
+            acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(va1, vb0, acc1);
+        }
+        __syncthreads();
+    }
+
+    const float sc = scale_ptr ? *scale_ptr : 1.0f;
+    const int gn = n0 + wn * 16 + l_r;
+    if (gn < N) {
+        const int gm0 = m0 + wm * 32 + 8 * l_h;
+        const int gm1 = gm0 + 16;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (gm0 + r < M) y[(size_t) (gm0 + r) * (size_t) ld + (size_t) gn] = sc * acc0[r];
+            if (gm1 + r < M) y[(size_t) (gm1 + r) * (size_t) ld + (size_t) gn] = sc * acc1[r];
+        }
+    }
+#endif
+}
+__device__ __forceinline__ float ue4m3_f32_g(uint8_t b) {
+    const uint32_t u = uint32_t(b) & 0x7Fu;
+    const uint32_t exp = (u >> 3) & 0xFu;
+    const uint32_t mant = u & 0x7u;
+    if (exp == 0u) return static_cast<float>(mant) * (1.0f / 512.0f);
+    if (exp == 15u && mant == 7u) return __uint_as_float(0x7FC00000u);
+    return __uint_as_float(((exp + 120u) << 23) | (mant << 20));
+}
+
+__global__ void __launch_bounds__(256) bf16_gemm_scaled_nvfp4_gfx12_kernel(
+    int M, int N, int K, const float* __restrict__ scale_ptr,
+    const uint8_t* __restrict__ w_planes, const uint16_t* __restrict__ act,
+    float* __restrict__ y, int64_t ld) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr int BM = 64, BN = 64, BK = 32;
+    alignas(16) __shared__ uint16_t as[BM][BK];  // 4 KiB
+    alignas(16) __shared__ uint16_t bs[BN][BK];  // 4 KiB
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int wm = warp >> 2, wn = warp & 3;
+    const int l_r = lane & 15, l_h = lane >> 4;
+    const int m0 = (int) blockIdx.y * BM;
+    const int n0 = (int) blockIdx.x * BN;
+    const int lr = tid >> 2, lc = (tid & 3) * 8;  // 64 rows x 4 uint4s = 256 threads
+    const uint8_t* w_scales = w_planes + bk::nvfp4p::scale_offset(N, K);
+    constexpr float kE2m1[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+
+    basalt::gpu::wmma_v8f32 acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    basalt::gpu::wmma_v8f32 acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const uint4 z = {0, 0, 0, 0};
+        const int ga = m0 + lr, gb = n0 + lr;
+        const int k = k0 + lc;
+        const bool ok_k = (k + 7) < K;
+        uint4 va_ld = z, vb_ld = z;
+        if (ga < M && ok_k) va_ld = *reinterpret_cast<const uint4*>(act + (size_t) ga * (size_t) K + (size_t) k);
+        else if (ga < M) {
+            uint16_t tmp[8] = {};
+            for (int i = 0; i < 8; ++i)
+                if (k + i < K) tmp[i] = act[(size_t) ga * (size_t) K + (size_t) (k + i)];
+            __builtin_memcpy(&va_ld, tmp, 16);
+        }
+        if (gb < N && ok_k) {
+            const float s = ue4m3_f32_g(w_scales[bk::nvfp4p::scale_index(gb, k >> 4, K)]);
+            const uint32_t packed = *reinterpret_cast<const uint32_t*>(w_planes + (size_t) gb * (size_t) (K >> 1) + (size_t) (k >> 1));
+            uint32_t out[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const unsigned q = (packed >> (8 * j)) & 0xffu;
+                const float lo = (q & 8u ? -1.f : 1.f) * kE2m1[q & 7u] * s;
+                const float hi = (q & 128u ? -1.f : 1.f) * kE2m1[(q >> 4) & 7u] * s;
+                out[j] = (uint32_t) bk::bf16_from_f32(lo) | ((uint32_t) bk::bf16_from_f32(hi) << 16);
+            }
+            vb_ld = make_uint4(out[0], out[1], out[2], out[3]);
+        }
+        *reinterpret_cast<uint4*>(&as[lr][lc]) = va_ld;
+        *reinterpret_cast<uint4*>(&bs[lr][lc]) = vb_ld;
+        __syncthreads();
+
+#pragma unroll
+        for (int ks = 0; ks < BK; ks += 16) {
+            const int kb = ks + 8 * l_h;
+            const uint4 a0u = *reinterpret_cast<const uint4*>(&as[wm * 32 + l_r][kb]);
+            const uint4 a1u = *reinterpret_cast<const uint4*>(&as[wm * 32 + 16 + l_r][kb]);
+            const uint4 b0u = *reinterpret_cast<const uint4*>(&bs[wn * 16 + l_r][kb]);
+            basalt::gpu::wmma_v8bf16 va0, va1, vb0;
+            __builtin_memcpy(&va0, &a0u, 16);
+            __builtin_memcpy(&va1, &a1u, 16);
+            __builtin_memcpy(&vb0, &b0u, 16);
+            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(va0, vb0, acc0);
+            acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(va1, vb0, acc1);
+        }
+        __syncthreads();
+    }
+
+    const float sc = scale_ptr ? *scale_ptr : 1.0f;
+    const int gn = n0 + wn * 16 + l_r;
+    if (gn < N) {
+        const int gm0 = m0 + wm * 32 + 8 * l_h;
+        const int gm1 = gm0 + 16;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (gm0 + r < M) y[(size_t) (gm0 + r) * (size_t) ld + (size_t) gn] = sc * acc0[r];
+            if (gm1 + r < M) y[(size_t) (gm1 + r) * (size_t) ld + (size_t) gn] = sc * acc1[r];
+        }
+    }
+#endif
+}
+}  // namespace
+#endif
+
+bool bf16_gemm_scaled(int rows, int cols, int K, const float* scale, const void* w, const void* act, float* y, int64_t ld, void* stream) {
+#if defined(BASALT_BACKEND_HIP)
+    if (rows <= 0 || cols <= 0 || K <= 0) return true;
+    const dim3 grd((unsigned) ((cols + 63) / 64), (unsigned) ((rows + 63) / 64));
+    bf16_gemm_scaled_gfx12_kernel<<<grd, dim3(256), 0, (cudaStream_t) stream>>>(
+        rows, cols, K, scale, static_cast<const uint16_t*>(w), static_cast<const uint16_t*>(act), y, ld);
+    check("bf16_gemm_scaled");
+    return true;
+#else
+    (void) rows; (void) cols; (void) K; (void) scale; (void) w; (void) act; (void) y; (void) ld; (void) stream;
+    return false;
+#endif
+}
+
+bool bf16_gemm_scaled_nvfp4(int rows, int cols, int K, const float* scale, const uint8_t* w_planes, const void* act, float* y, int64_t ld, void* stream) {
+#if defined(BASALT_BACKEND_HIP)
+    if (rows <= 0 || cols <= 0 || K <= 0) return true;
+    if (!bk::nvfp4p::fits(cols, K)) return false;
+    const dim3 grd((unsigned) ((cols + 63) / 64), (unsigned) ((rows + 63) / 64));
+    bf16_gemm_scaled_nvfp4_gfx12_kernel<<<grd, dim3(256), 0, (cudaStream_t) stream>>>(
+        rows, cols, K, scale, w_planes, static_cast<const uint16_t*>(act), y, ld);
+    check("bf16_gemm_scaled_nvfp4");
+    return true;
+#else
+    (void) rows; (void) cols; (void) K; (void) scale; (void) w_planes; (void) act; (void) y; (void) ld; (void) stream;
+    return false;
+#endif
 }
 
 }  // namespace basalt::models::museglimmer

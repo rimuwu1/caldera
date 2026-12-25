@@ -420,6 +420,117 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxG
         }
     };
 
+#if defined(BASALT_HIP_GFX12)
+    // Native RDNA4 (gfx12) 16x16x16 FP8 WMMA: 0 shuffles in K-loop, 2x fewer WMMAs, full 16x16 tiles.
+    // Per warp: 4 token tiles (64 tok) x 2 weight-row tiles (32 rows).
+    const int l_r = lane & 15, l_h = lane >> 4;
+    basalt::gpu::wmma_v8f32 acc[4][2];
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) acc[mt][nt] = {0, 0, 0, 0, 0, 0, 0, 0};
+    }
+
+#pragma unroll 1
+    for (int kt = 0; kt < nkt; ++kt) {
+        load_stage(0, kt);
+        __syncthreads();
+        const uint8_t* as = smem;
+        const uint8_t* bs = smem + kMxNS * kMxStageBytes;
+        const uint32_t* asc = reinterpret_cast<const uint32_t*>(as + kMxStageCodes);
+        const uint32_t* bsc = reinterpret_cast<const uint32_t*>(bs + kMxStageCodes);
+
+        const uint32_t sfb_u0 = bsc[warp_n * 32 + l_r];
+        const uint32_t sfb_u1 = bsc[warp_n * 32 + 16 + l_r];
+
+        auto step = [&]<int KS>() {
+            const float sb0 = ue8m0_to_f32((sfb_u0 >> (KS * 8)) & 0xFFu);
+            const float sb1 = ue8m0_to_f32((sfb_u1 >> (KS * 8)) & 0xFFu);
+            const int kb0 = KS * 32 + 8 * l_h;
+            const int kb1 = kb0 + 16;
+            basalt::gpu::wmma_v2i32 va0[4], va1[4];
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt) {
+                const int tok_r = warp_m * 64 + mt * 16 + l_r;
+                const uint2 u0 = *reinterpret_cast<const uint2*>(as + sw128(tok_r, kb0));
+                const uint2 u1 = *reinterpret_cast<const uint2*>(as + sw128(tok_r, kb1));
+                va0[mt] = {(int) u0.x, (int) u0.y};
+                va1[mt] = {(int) u1.x, (int) u1.y};
+            }
+            const int wr0 = warp_n * 32 + l_r;
+            const int wr1 = wr0 + 16;
+            const uint2 v0_0 = *reinterpret_cast<const uint2*>(bs + sw128(wr0, kb0));
+            const uint2 v0_1 = *reinterpret_cast<const uint2*>(bs + sw128(wr0, kb1));
+            const uint2 v1_0 = *reinterpret_cast<const uint2*>(bs + sw128(wr1, kb0));
+            const uint2 v1_1 = *reinterpret_cast<const uint2*>(bs + sw128(wr1, kb1));
+            const basalt::gpu::wmma_v2i32 vb0_0 = {(int) v0_0.x, (int) v0_0.y};
+            const basalt::gpu::wmma_v2i32 vb0_1 = {(int) v0_1.x, (int) v0_1.y};
+            const basalt::gpu::wmma_v2i32 vb1_0 = {(int) v1_0.x, (int) v1_0.y};
+            const basalt::gpu::wmma_v2i32 vb1_1 = {(int) v1_1.x, (int) v1_1.y};
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt) {
+                float sa[8];
+                const int abase = warp_m * 64 + mt * 16 + 8 * l_h;
+#pragma unroll
+                for (int r = 0; r < 8; ++r) sa[r] = ue8m0_to_f32((asc[abase + r] >> (KS * 8)) & 0xFFu);
+                basalt::gpu::wmma_v8f32 d0 = {0, 0, 0, 0, 0, 0, 0, 0};
+                basalt::gpu::wmma_v8f32 d1 = {0, 0, 0, 0, 0, 0, 0, 0};
+                d0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(va0[mt], vb0_0, d0);
+                d0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(va1[mt], vb0_1, d0);
+                d1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(va0[mt], vb1_0, d1);
+                d1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(va1[mt], vb1_1, d1);
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    acc[mt][0][r] = fmaf(d0[r], sa[r] * sb0, acc[mt][0][r]);
+                    acc[mt][1][r] = fmaf(d1[r], sa[r] * sb1, acc[mt][1][r]);
+                }
+            }
+        };
+        step.template operator()<0>();
+        step.template operator()<1>();
+        step.template operator()<2>();
+        step.template operator()<3>();
+        __syncthreads();
+    }
+
+    bk::pdl_launch_dependents();
+
+    const int grp = tid >> 7, i128 = tid & 127;
+    const uint16_t* svh_m = m == 0 ? a.svh0 : a.svh1;
+    const float sv = svh_m ? __half2float(__ushort_as_half(svh_m[a.row0 + block_n * 128 + i128])) : 1.0f;
+    float* om = a.out + (size_t) m * (size_t) a.M * (size_t) a.ld_y;
+    const int col_out = block_n * 128 + i128;
+    float* out_sm = reinterpret_cast<float*>(smem);
+    float* fw_sm = reinterpret_cast<float*>(smem + 64 * 128 * sizeof(float));
+    float* my_fw = fw_sm + grp * 128;
+    for (int half = 0; half < 2; ++half) {
+        if (warp_m == half) {
+            const int lr0 = warp_n * 32 + l_r;
+            const int lr1 = lr0 + 16;
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt) {
+                const int lt_base = mt * 16 + 8 * l_h;
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    out_sm[(lt_base + r) * 128 + lr0] = acc[mt][0][r];
+                    out_sm[(lt_base + r) * 128 + lr1] = acc[mt][1][r];
+                }
+            }
+        }
+        __syncthreads();
+        const int base_t = half * 64;
+        const int lim = min(64, max(0, a.M - (block_m * kMxBT + base_t)));
+        const int n_it = (lim + 1) >> 1;
+        for (int it = 0; it < n_it; ++it) {
+            const int lt = 2 * it + grp;
+            float v = out_sm[lt * 128 + i128];
+            if (svh_m) v = fwht128(v, my_fw, i128) * sv;
+            const int gt = block_m * 128 + base_t + lt;
+            if (gt < a.M) om[(size_t) gt * (size_t) a.ld_y + (size_t) col_out] = v;
+        }
+        __syncthreads();
+    }
+#else
     float acc[4][4][4] = {};
 #if !defined(BASALT_BACKEND_HIP)
     if (nkt > 0) {
@@ -552,6 +663,7 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxG
         if (gt < a.M) om[(size_t) gt * (size_t) a.ld_y + (size_t) col_out] = v;
     }
 #endif
+#endif
 }
 
 // ---- Stage 3: SwiGLU (inputs already Hadamard*svh from GEMM epilogue) + fused down Hadamard-128 + MXFP8 quant --------
@@ -614,9 +726,22 @@ void launch_dequant(const StqDenseMat& m0, const StqDenseMat* m1, uint8_t* w_cod
     const dim3 grd((unsigned) (a.n_mat * (strip_rows / 32)), (unsigned) (a.K / kHad));
     const dim3 blk(128);
     switch (a.n) {
+        case 32: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<32>>, grd, blk, 0, st, a); break;
+        case 34: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<34>>, grd, blk, 0, st, a); break;
+        case 36: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<36>>, grd, blk, 0, st, a); break;
+        case 38: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<38>>, grd, blk, 0, st, a); break;
         case 40: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<40>>, grd, blk, 0, st, a); break;
+        case 42: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<42>>, grd, blk, 0, st, a); break;
+        case 44: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<44>>, grd, blk, 0, st, a); break;
+        case 46: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<46>>, grd, blk, 0, st, a); break;
         case 48: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<48>>, grd, blk, 0, st, a); break;
+        case 50: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<50>>, grd, blk, 0, st, a); break;
+        case 52: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<52>>, grd, blk, 0, st, a); break;
+        case 54: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<54>>, grd, blk, 0, st, a); break;
         case 56: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<56>>, grd, blk, 0, st, a); break;
+        case 58: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<58>>, grd, blk, 0, st, a); break;
+        case 60: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<60>>, grd, blk, 0, st, a); break;
+        case 62: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<62>>, grd, blk, 0, st, a); break;
         case 64: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<64>>, grd, blk, 0, st, a); break;
         default:
             if (a.n <= 42) bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<DynDqPolicy<1>>, grd, blk, 0, st, a);
