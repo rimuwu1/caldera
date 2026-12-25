@@ -86,7 +86,7 @@ struct PromptArgsHip {
 };
 
 template <int KF>
-__global__ void __launch_bounds__(kHipThreads, 2) attn_prompt_hip_kernel(const PromptArgsHip a, int rows) {
+__global__ void __launch_bounds__(kHipThreads, 3) attn_prompt_hip_kernel(const PromptArgsHip a, int rows) {
     using v8f32 = float __attribute__((ext_vector_type(8)));
 #if defined(__gfx1200__) || defined(__gfx1201__)
     using vf16 = _Float16 __attribute__((ext_vector_type(8)));
