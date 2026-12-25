@@ -78,9 +78,11 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq)
     }
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
+#if !defined(BASALT_BACKEND_HIP)
         wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
         blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
         zero_ = c.take<float>(1);
+#endif
         dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
     }
 }
@@ -124,7 +126,11 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         err = "cannot create the prompt path's stream";
         return false;
     }
-    if (use_draft) {
+    if (use_draft
+#if defined(BASALT_BACKEND_HIP)
+        && m.cut().split()
+#endif
+    ) {
         cublasHandle_t h = nullptr;
         if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
             err = "cannot open cuBLAS for the prompt path";
@@ -213,6 +219,10 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
 // accumulation) from the matrix's values written out as bf16 for the call (exact), its tensor scale applied to the sums.
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
+#if defined(BASALT_BACKEND_HIP)
+    if (!main_bits_ && bf16_gemm_scaled_nvfp4(rows, (int) w.rows, (int) w.K, w.scale, w.w, act, y, ld, st)) return;
+    if (!wb_) throw std::runtime_error("museglimmer prompt: fused NVFP4 bf16_gemm_scaled unavailable and wb_ not allocated");
+#endif
     bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
     const uint16_t* wb = wb_;
     const cublasHandle_t h = (cublasHandle_t) blas_;

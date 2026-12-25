@@ -273,7 +273,11 @@ __device__ __forceinline__ void split128_hi(float v, float* smax, __half* hi, fl
     const float s = live ? __uint_as_float((uint32_t) (127 + 6 - ex) << 23) : 0.f;
     const size_t kt = (size_t) blk * 8u + (size_t) (tx >> 4);
     const size_t p = (((size_t) m * (size_t) (n >> 4) + kt) * (size_t) T + (size_t) t) * 16u +
+#if defined(BASALT_HIP_GFX12)
+                     (size_t) (tx & 15u);
+#else
                      (size_t) frag_pos((int) (tx & 15u));
+#endif
     hi[p] = __float2half_rn(v * s);
     if (tx == 0) {
         inv[((size_t) m * (size_t) (n / kHad) + (size_t) blk) * (size_t) T + (size_t) t] =
@@ -308,6 +312,66 @@ __device__ __forceinline__ void split128_hi_t(float v, float* smax, __half* hi, 
             live ? __uint_as_float((uint32_t) (127 + ex - 6) << 23) : 0.f;
     }
 }
+
+#if defined(BASALT_HIP_GFX12)
+__device__ __forceinline__ basalt::gpu::wmma_v8f16 wmma_pack_a_gfx12(const uint32_t (&af)[4]) {
+    return basalt::gpu::wmma_pack_a_m16k16_f16(af[0], af[1], af[2], af[3]);
+}
+
+__device__ __forceinline__ basalt::gpu::wmma_v8f16 wmma_pack_a_lds_gfx12(const uint32_t (&af)[4],
+                                                                         uint32_t (*ap)[4], int lane) {
+    const int g = lane >> 2, s = lane & 3;
+    ap[g][s] = af[0];
+    ap[g + 8][s] = af[1];
+    ap[g + 16][s] = af[2];
+    ap[g + 24][s] = af[3];
+    __syncwarp();
+    const uint4 v = *reinterpret_cast<const uint4*>(ap[lane]);
+    basalt::gpu::wmma_v8f16 va;
+    __builtin_memcpy(&va, &v, 16);
+    __syncwarp();
+    return va;
+}
+
+__device__ __forceinline__ void wmma_pack_a_pair_lds_gfx12(const uint32_t (&af0)[4], const uint32_t (&af1)[4],
+                                                           basalt::gpu::wmma_v8f16& va0, basalt::gpu::wmma_v8f16& va1,
+                                                           uint32_t (*ap)[32][4], int lane) {
+    const int g = lane >> 2, s = lane & 3;
+    ap[0][g][s] = af0[0];
+    ap[0][g + 8][s] = af0[1];
+    ap[0][g + 16][s] = af0[2];
+    ap[0][g + 24][s] = af0[3];
+    ap[1][g][s] = af1[0];
+    ap[1][g + 8][s] = af1[1];
+    ap[1][g + 16][s] = af1[2];
+    ap[1][g + 24][s] = af1[3];
+    __syncwarp();
+    const uint4 v0 = *reinterpret_cast<const uint4*>(ap[0][lane]);
+    const uint4 v1 = *reinterpret_cast<const uint4*>(ap[1][lane]);
+    __builtin_memcpy(&va0, &v0, 16);
+    __builtin_memcpy(&va1, &v1, 16);
+    __syncwarp();
+}
+
+__device__ __forceinline__ void wmma_accum_gfx12(basalt::gpu::wmma_v8f32& acc,
+                                                 const basalt::gpu::wmma_v8f16& va,
+                                                 const uint4& b_raw) {
+    basalt::gpu::wmma_v8f16 vb;
+    __builtin_memcpy(&vb, &b_raw, 16);
+    acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(va, vb, acc);
+}
+
+__device__ __forceinline__ void fold_wmma_gfx12(float (&rh0)[8], float (&rh1)[8],
+                                                const basalt::gpu::wmma_v8f32& dh0,
+                                                const basalt::gpu::wmma_v8f32& dh1,
+                                                float s) {
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        rh0[r] = fmaf(dh0[r], s, rh0[r]);
+        rh1[r] = fmaf(dh1[r], s, rh1[r]);
+    }
+}
+#endif
 
 __device__ __forceinline__ float load_act(const void* x, bool x_bf16, size_t idx) {
     if (x_bf16) return __bfloat162float(__ushort_as_bfloat16(static_cast<const uint16_t*>(x)[idx]));

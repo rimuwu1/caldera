@@ -134,7 +134,11 @@ __global__ void __launch_bounds__(kHad) stq_dense_in_kernel(const void* x, bool 
 
 template<class Policy>
 __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, int warp, int lane,
-                                         float (*part)[kDecodeWarps][8][16], uint32_t (*wsmem)[2][256]) {
+                                         float (*part)[kDecodeWarps][8][16], uint32_t (*wsmem)[2][256]
+#if defined(BASALT_HIP_GFX12)
+                                         , uint32_t (*apack)[2][32][4]
+#endif
+                                         ) {
     using LW = typename Policy::LW;
     const int pbands = a.rows / 32, m = (int) bx / pbands, pb = (int) bx % pbands;
     const int n = Policy::rate_n(a, m);
@@ -154,6 +158,86 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
         }
         cp_async_commit();
     };
+#if defined(BASALT_HIP_GFX12)
+    bk::pdl_wait();
+    const int l_r = lane & 15, l_h = lane >> 4;
+    const int t_act = min(l_r, a.T - 1);
+    const int kt_stride = a.T * 2;  // uint4 units (16 halfs = 2 uint4s per token)
+    const uint4* __restrict__ xh =
+        (const uint4*) a.hi + ((size_t) m * (size_t) kt_n * (size_t) a.T + (size_t) t_act) * 2u + l_h;
+    const float* __restrict__ inv_m = a.inv + (size_t) m * (size_t) nb * (size_t) a.T;
+
+    float rh0[8] = {};
+    float rh1[8] = {};
+
+    auto load_half_regs = [&](int hidx, uint4& p0, uint4& p1) {
+        const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
+        if (lane < n) p0 = src4[lane];
+        if constexpr (!Policy::kStatic || Policy::kN > 32) {
+            if (lane + 32 < n) p1 = src4[lane + 32];
+        }
+    };
+    auto store_half_smem = [&](int stage, const uint4& p0, const uint4& p1) {
+        uint4* dst4 = (uint4*) wsmem[warp][stage];
+        if (lane < n) dst4[lane] = p0;
+        if constexpr (!Policy::kStatic || Policy::kN > 32) {
+            if (lane + 32 < n) dst4[lane + 32] = p1;
+        }
+    };
+
+    if (b0 < b1) {
+        uint4 p0{}, p1{};
+        load_half_regs(2 * b0, p0, p1);
+        int stage = 0;
+#pragma unroll 1
+        for (int b = b0; b < b1; ++b) {
+            basalt::gpu::wmma_v8f32 dh0 = {0, 0, 0, 0, 0, 0, 0, 0};
+            basalt::gpu::wmma_v8f32 dh1 = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+            for (int half = 0; half < 2; ++half) {
+                store_half_smem(stage, p0, p1);
+                const bool has_next = (half == 0) || (b + 1 < b1);
+                uint4 np0{}, np1{};
+                if (has_next) load_half_regs(2 * b + half + 1, np0, np1);
+                const uint4* xh_h = xh + (size_t) (8 * b + 4 * half) * (size_t) kt_stride;
+                uint4 h[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) h[i] = __ldg(xh_h + i * kt_stride);
+                const uint32_t* cur = wsmem[warp][stage];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t* t0 = cur + i * n;
+                    const uint32_t* t1 = t0 + W;
+                    uint32_t w0[LW::NW], w1[LW::NW], af0[4], af1[4];
+#pragma unroll
+                    for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx[j]];
+#pragma unroll
+                    for (int j = 0; j < LW::NW; ++j) w1[j] = t1[lw.idx[j]];
+                    Policy::frag(lw, w0, pp, af0);
+                    Policy::frag(lw, w1, pp, af1);
+                    basalt::gpu::wmma_v8f16 va0, va1;
+                    wmma_pack_a_pair_lds_gfx12(af0, af1, va0, va1, apack[warp], lane);
+                    wmma_accum_gfx12(dh0, va0, h[i]);
+                    wmma_accum_gfx12(dh1, va1, h[i]);
+                }
+                p0 = np0;
+                p1 = np1;
+                stage ^= 1;
+            }
+            const float* inv_b = inv_m + (size_t) b * (size_t) a.T;
+            fold_wmma_gfx12(rh0, rh1, dh0, dh1, __ldg(inv_b + t_act));
+        }
+    }
+    bk::pdl_launch_dependents();
+    if (l_r < a.T) {
+        const int rbase = l_h * 8;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            part[0][warp][l_r][rbase + r] = rh0[r];
+            part[1][warp][l_r][rbase + r] = rh1[r];
+        }
+    }
+#else
     if (b0 < b1) issue_half(0, 2 * b0);
     bk::pdl_wait();
 
@@ -222,6 +306,7 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
         part[1][warp][ec1][gid] = rh1[1];
         part[1][warp][ec1][gid + 8] = rh1[3];
     }
+#endif
     __syncthreads();
     float* om = a.out + (size_t) m * (size_t) a.T * (size_t) a.rows;
     for (int idx = (int) threadIdx.x; idx < 32 * a.T; idx += 32 * kDecodeWarps) {
@@ -237,7 +322,12 @@ template<class Policy>
 __global__ void __launch_bounds__(32 * kDecodeWarps, 6) stq_dense_t8_kernel(DenseRowsArgs a) {
     __shared__ float part[2][kDecodeWarps][8][16];        // 4 KiB
     alignas(16) __shared__ uint32_t wsmem[kDecodeWarps][2][256];   // 8 KiB
+#if defined(BASALT_HIP_GFX12)
+    alignas(16) __shared__ uint32_t apack[kDecodeWarps][2][32][4];  // 4 KiB
+    t8_stage<Policy>(a, blockIdx.x, threadIdx.x >> 5, threadIdx.x & 31, part, wsmem, apack);
+#else
     t8_stage<Policy>(a, blockIdx.x, threadIdx.x >> 5, threadIdx.x & 31, part, wsmem);
+#endif
 }
 
 // ---- Stage 3: output Hadamard-128 * svh (Store, SwiGLU, or fused SwiGLU + down input Hadamard/scale) -----------------
@@ -314,9 +404,15 @@ void launch_rows(const DenseRowsArgs& a, cudaStream_t st) {
         if (a.n <= 42 && a.n1 <= 42) launch_t8_grid(stq_dense_t8_kernel<DynDecodePolicy<1>>, grd, blk, st, a);
         else launch_t8_grid(stq_dense_t8_kernel<DynDecodePolicy<2>>, grd, blk, st, a);
     } else {
-        // Static rates: the hot 40..64 (the -v2 packs' 46..62 among them); every other rate runs dynamic.
+        // Static rates: cover STQ 2.50bpw/3.00bpw/3.50bpw hot rates (32..64); every other rate runs dynamic.
         switch (a.n) {
+            case 32: launch_t8_grid(stq_dense_t8_kernel<StaticDecodePolicy<32>>, grd, blk, st, a); break;
+            case 34: launch_t8_grid(stq_dense_t8_kernel<StaticDecodePolicy<34>>, grd, blk, st, a); break;
+            case 36: launch_t8_grid(stq_dense_t8_kernel<StaticDecodePolicy<36>>, grd, blk, st, a); break;
+            case 38: launch_t8_grid(stq_dense_t8_kernel<StaticDecodePolicy<38>>, grd, blk, st, a); break;
             case 40: launch_t8_grid(stq_dense_t8_kernel<StaticDecodePolicy<40>>, grd, blk, st, a); break;
+            case 42: launch_t8_grid(stq_dense_t8_kernel<StaticDecodePolicy<42>>, grd, blk, st, a); break;
+            case 44: launch_t8_grid(stq_dense_t8_kernel<StaticDecodePolicy<44>>, grd, blk, st, a); break;
             case 46: launch_t8_grid(stq_dense_t8_kernel<StaticDecodePolicy<46>>, grd, blk, st, a); break;
             case 48: launch_t8_grid(stq_dense_t8_kernel<StaticDecodePolicy<48>>, grd, blk, st, a); break;
             case 50: launch_t8_grid(stq_dense_t8_kernel<StaticDecodePolicy<50>>, grd, blk, st, a); break;
