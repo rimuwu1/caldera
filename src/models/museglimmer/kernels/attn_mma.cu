@@ -108,12 +108,13 @@ __global__ void __launch_bounds__(RG * 32, RG <= 4 ? 2 : 1) attn_mma_hip_kernel(
 
     const int r0 = (blockIdx.y / sh.n_kv) * RG;
     const int h = blockIdx.y % sh.n_kv, ch = blockIdx.x;
-    int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1;
+    int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1, w0_min = INT_MAX;
     for (int j = 0; j < RG && r0 + j < rows; ++j) {
         const Split sp = split_of(a.pos[r0 + j], W);
         if (ch >= sp.chunks) continue;
         const int lo = (int) (sp.lo + ch * sp.len), hi = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
         kmin = min(kmin, lo), kmax = max(kmax, hi);
+        if (a.tree) w0_min = min(w0_min, a.tree[(size_t) (r0 + j) * kTreeSlots]);
         if (j == rg) wlo = lo, whi = hi;
     }
     if (kmax < 0) return;
@@ -174,9 +175,6 @@ __global__ void __launch_bounds__(RG * 32, RG <= 4 ? 2 : 1) attn_mma_hip_kernel(
 #endif
     }
 
-    const int32_t* tt = a.tree ? a.tree + (size_t) rrow * kTreeSlots : nullptr;
-    const auto cell_of = [&](int key) { return tree_cell(tt, key) % cache.cap; };
-
     const auto decode8 = [&](const void* base, int64_t stride, int cell, int c, bool ok) -> uint4 {
         if (!ok) return make_uint4(0u, 0u, 0u, 0u);
         if constexpr (KF == (int) KvType::F16) {
@@ -217,38 +215,29 @@ __global__ void __launch_bounds__(RG * 32, RG <= 4 ? 2 : 1) attn_mma_hip_kernel(
         }
     };
 
-    const auto load_tile = [&](int tile) {
+    const auto load_tile_row = [&](int tile, const int32_t* tree_row, int r_hi) {
+        const auto cell_of_r = [&](int key) { return (tree_row ? tree_cell(tree_row, key) : key) % cache.cap; };
         constexpr int per_row = HD / 8; // 16
         constexpr int kTotal = kDecKeys * per_row; // 256
-        if constexpr (kThreads > kTotal) {
-            if (tid < kTotal) {
-                const int j = tid / per_row, c = tid - j * per_row;
-                const int key = tile * kDecKeys + j;
-                const bool ok = key >= kmin && key <= kmax;
-                const int cell = ok ? (int) cell_of(key) : 0;
-                *reinterpret_cast<uint4*>(Kt + (size_t) j * kHipKLd + 8 * c) = decode8(cache.k, cache.cs, cell, c, ok);
-                const uint4 vv = decode8(cache.v, cache.vcs, cell, c, ok);
-                __half vh[8];
-                __builtin_memcpy(vh, &vv, 16);
+        auto load_one = [&](int x) {
+            const int j = x / per_row, c = x - j * per_row;
+            const int key = tile * kDecKeys + j;
+            bool ok = key >= kmin && key <= r_hi;
+            if (ok && tree_row && key >= tree_row[0] && (key - tree_row[0]) >= (kTreeSlots - 1)) ok = false;
+            const int cell = ok ? (int) cell_of_r(key) : 0;
+            *reinterpret_cast<uint4*>(Kt + (size_t) j * kHipKLd + 8 * c) = decode8(cache.k, cache.cs, cell, c, ok);
+            const uint4 vv = decode8(cache.v, cache.vcs, cell, c, ok);
+            __half vh[8];
+            __builtin_memcpy(vh, &vv, 16);
 #pragma unroll
-                for (int e = 0; e < 8; ++e) Vt[(size_t) (8 * c + e) * kHipVLd + j] = vh[e];
-            }
+            for (int e = 0; e < 8; ++e) Vt[(size_t) (8 * c + e) * kHipVLd + j] = vh[e];
+        };
+        if constexpr (kThreads > kTotal) {
+            if (tid < kTotal) load_one(tid);
         } else {
             constexpr int kItems = kTotal / kThreads; // 8 for RG=1, 2 for RG=4, 1 for RG=8
 #pragma unroll
-            for (int u = 0; u < kItems; ++u) {
-                const int x = tid + u * kThreads;
-                const int j = x / per_row, c = x - j * per_row;
-                const int key = tile * kDecKeys + j;
-                const bool ok = key >= kmin && key <= kmax;
-                const int cell = ok ? (int) cell_of(key) : 0;
-                *reinterpret_cast<uint4*>(Kt + (size_t) j * kHipKLd + 8 * c) = decode8(cache.k, cache.cs, cell, c, ok);
-                const uint4 vv = decode8(cache.v, cache.vcs, cell, c, ok);
-                __half vh[8];
-                __builtin_memcpy(vh, &vv, 16);
-#pragma unroll
-                for (int e = 0; e < 8; ++e) Vt[(size_t) (8 * c + e) * kHipVLd + j] = vh[e];
-            }
+            for (int u = 0; u < kItems; ++u) load_one(tid + u * kThreads);
         }
     };
 
@@ -268,11 +257,10 @@ __global__ void __launch_bounds__(RG * 32, RG <= 4 ? 2 : 1) attn_mma_hip_kernel(
     for (int dt = 0; dt < KS; ++dt) o[dt] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     float m = -INFINITY, l = 0.f;
 
-    for (int tile = t0; tile <= t1; ++tile) {
-        if (tile > t0) lds_sync();
-        load_tile(tile);
-        lds_sync();
-        if (!wact || tile < wt0 || tile > wt1) continue;
+    // All prefix tiles strictly before w0_min share the exact same KV cells across all RG tree rows.
+    const int t_shared_end = !a.tree ? t1 : min(t1, w0_min > 0 ? (w0_min / kDecKeys) - 1 : -1);
+    const auto compute_tile = [&](int tile) {
+        if (!wact || tile < wt0 || tile > wt1) return;
 
         v8f32 s = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #if defined(BASALT_HIP_GFX11)
@@ -331,7 +319,7 @@ __global__ void __launch_bounds__(RG * 32, RG <= 4 ? 2 : 1) attn_mma_hip_kernel(
         }
         mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 16));
         const bool active = mx != -INFINITY;
-        if (!__any_sync(0xffffffffu, active)) continue;
+        if (!__any_sync(0xffffffffu, active)) return;
         const float mn = active ? fmaxf(m, mx) : m;
         const float corr = (!active || mn == -INFINITY) ? 1.f : exp2f(m - mn);
         vf16 pf;
@@ -373,7 +361,7 @@ __global__ void __launch_bounds__(RG * 32, RG <= 4 ? 2 : 1) attn_mma_hip_kernel(
         }
         mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 16));
         const bool active = mx != -INFINITY;
-        if (!__any_sync(0xffffffffu, active)) continue;
+        if (!__any_sync(0xffffffffu, active)) return;
         const float mn = active ? fmaxf(m, mx) : m;
         const float corr = (!active || mn == -INFINITY) ? 1.f : exp2f(m - mn);
         float p_val[8], sum = 0.f;
@@ -471,6 +459,28 @@ __global__ void __launch_bounds__(RG * 32, RG <= 4 ? 2 : 1) attn_mma_hip_kernel(
             }
         }
 #endif
+    };
+
+    // Shared prefix loop: all RG rows share one cooperative load_tile_row per tile.
+    for (int tile = t0; tile <= t_shared_end; ++tile) {
+        if (tile > t0) lds_sync();
+        load_tile_row(tile, nullptr, kmax);
+        lds_sync();
+        compute_tile(tile);
+    }
+    // Tree tail loop (<= 2 boundary/tree tiles): load each active row's tree tile into the same Kt/Vt buffer (0 extra LDS).
+    for (int tile = max(t0, t_shared_end + 1); tile <= t1; ++tile) {
+        for (int j = 0; j < RG && r0 + j < rows; ++j) {
+            const Split sp_j = split_of(a.pos[r0 + j], W);
+            if (ch >= sp_j.chunks) continue;
+            const int lo_j = (int) (sp_j.lo + ch * sp_j.len);
+            const int hi_j = (int) min(sp_j.lo + (ch + 1) * sp_j.len, sp_j.lo + sp_j.n) - 1;
+            if (tile < lo_j / kDecKeys || tile > hi_j / kDecKeys) continue;
+            lds_sync();
+            load_tile_row(tile, a.tree + (size_t) (r0 + j) * kTreeSlots, hi_j);
+            lds_sync();
+            if (rg == j) compute_tile(tile);
+        }
     }
 
     if (rok && wact) {
@@ -559,12 +569,13 @@ __global__ void __launch_bounds__((Cfg<RG, kKeys>::kThreads), 1) attn_mma_kernel
     // once, each warp computing its own row's tiles as a block of one row would
     const int r0 = (blockIdx.y / sh.n_kv) * RG;
     const int h = blockIdx.y % sh.n_kv, ch = blockIdx.x;
-    int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1;
+    int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1, w0_min = INT_MAX;
     for (int j = 0; j < RG && r0 + j < rows; ++j) {
         const Split sp = split_of(a.pos[r0 + j], W);
         if (ch >= sp.chunks) continue;
         const int lo = (int) (sp.lo + ch * sp.len), hi = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
         kmin = min(kmin, lo), kmax = max(kmax, hi);
+        if (a.tree) w0_min = min(w0_min, a.tree[(size_t) (r0 + j) * kTreeSlots]);
         if (j == rg) wlo = lo, whi = hi;
     }
     if (kmax < 0) return;
@@ -872,9 +883,9 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
-    // a window's rows share their tiles: kDecRows (or 8/16 on HIP) rows of one segment a block (a tree's rows each read their own keys)
+    // a window's rows share their tiles: kDecRows (or 8/16 on HIP) rows of one segment a block (including tree prefix sharing)
 #if defined(__HIPCC__)
-    const int rg = (rows > 1 && !d.tree && d.kv.at.n == 0) ? (rows > 8 ? 16 : rows > 4 ? 8 : kDecRows) : 1;
+    const int rg = (rows > 1 && d.kv.at.n == 0) ? (rows > 8 ? 16 : rows > 4 ? 8 : kDecRows) : 1;
     const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
     if (rg == 16) launch<16>(a, rows, grid, st);
     else if (rg == 8) launch<8>(a, rows, grid, st);
