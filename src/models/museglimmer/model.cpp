@@ -13,6 +13,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/mapped_table.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -160,6 +161,7 @@ MuseGlimmerModel::~MuseGlimmerModel() {
         const core::OnDevice on(d);
         cudaFree(p);
     }
+    if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -248,6 +250,38 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     return m.scale != nullptr;
 }
 
+bool MuseGlimmerModel::mapped_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
+                                  std::string& err) {
+    namespace nvfp4p = basalt::kernels::nvfp4p;
+    const TensorRef* t = pack_.find(name + ".weight");
+    if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(rows, K) || t->shape.size() != 2 ||
+        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows || !nvfp4p::fits(rows, K)) {
+        err = name + ".weight" + (t ? " is not NVFP4_PLANES [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+        return false;
+    }
+    core::LoadItem it;
+    it.file = file;
+    it.off = t->offset;
+    it.bytes = t->bytes;
+    core::MappedTable tbl;
+    if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt museglimmer", "the token embedding",
+                                    [&](uint64_t b) { return device_buf(b); }, tbl, err))
+        return false;
+    reads.add(it);
+    embd_host_ = tbl.host;
+    m.w = static_cast<uint8_t*>(tbl.dev);
+    m.rows = rows;
+    m.K = K;
+    if (tbl.in_vram()) {
+        weight_bytes_ += t->bytes;
+    } else {
+        basalt::log::info("basalt museglimmer", "token embedding: %.0f MiB in mapped host RAM (freed from VRAM)",
+                          (double) t->bytes / (double) kMiB);
+    }
+    m.scale = small_f32(name + ".scale", reads, file, err);
+    return m.scale != nullptr;
+}
+
 bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
                                 Mat& nv, StqMat& stq, std::string& err) {
     const TensorRef* t = pack_.find(name + ".weight");
@@ -322,7 +356,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
-    if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
+    if (!mapped_mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
@@ -557,7 +591,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.free = ask.cards[0].free;
     c.total = ask.cards[0].total;
     for (const auto& [name, t] : pack.tensors) {
-        if (name.starts_with("dflash.") || name.starts_with("v.")) continue;   // drafter below; vision staged in RAM
+        if (name.starts_with("dflash.") || name.starts_with("v.") || name == "token_embd.weight") continue;   // drafter below; vision & embd in RAM
         if (t.type == kTypeBF16) {   // a norm: its fp32 factors
             c.weights += core::cuda_malloc_bytes(t.bytes * 2);
             continue;
