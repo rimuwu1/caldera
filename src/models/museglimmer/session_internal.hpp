@@ -135,6 +135,9 @@ public:
                                const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
                                model::ImageGrid& grid, std::vector<double>& times);
     bool reads_video() const override { return m_.encoder().staged(); }
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override {
+        return prefill_embeddings(rows, n_rows, pos, grid, {});
+    }
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
                                      const model::PrefillCallbacks&) override;
     // session_decode.cpp

@@ -51,6 +51,19 @@ public:
     bool encode(std::string_view text, bool parse_special, const std::vector<Span>& plain,
                 const std::vector<size_t>& cuts, std::vector<int32_t>& out, std::string& err);
 
+    /// A plain token for this entire piece, without running merges or touching the encode cache.
+    int32_t whole_id(std::string_view bytes) const {
+        if (ignore_merges_) {
+            if (bytes.empty()) return -1;
+            const auto it = whole_.find(bytes);
+            return it == whole_.end() ? -1 : it->second;
+        }
+        // A single byte needs no merges in byte BPE. SentencePiece byte ids are fallbacks.
+        if (spm_ || bytes.size() != 1 || raw_.empty()) return -1;
+        const int32_t id = byte_id_[(uint8_t) bytes.front()];
+        return is_special(id) ? -1 : id;
+    }
+
     /// The raw bytes one token stands for (empty for an id without a token).
     const std::string& token_bytes(int32_t id) const { return raw_[(size_t) id]; }
     /// Whether `id` is a special/control token (token_type 3 or 4).

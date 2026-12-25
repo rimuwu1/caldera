@@ -123,6 +123,52 @@ void serial_expert(const Format& fm, const uint8_t* blob, int nt, float* const* 
     }
 }
 
+bool wide_gateless_mxfp4() {
+    constexpr int h = 768, ff = 4096;
+    constexpr float cap = 16.f;
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, h, ff, f, err)) {
+        std::printf("FAIL: 4096-wide MXFP4 expert: %s\n", err.c_str());
+        return false;
+    }
+    cpu::native_fmt_gateless(f, cap);
+    const size_t mid = (size_t) ff * ggml_row_size(GGML_TYPE_MXFP4, h);
+    const size_t end = mid + (size_t) h * ggml_row_size(GGML_TYPE_MXFP4, ff);
+    if (f.up_off != 0 || f.down_off != mid || f.bytes != end) return false;
+
+    // One nonzero coefficient through the last intermediate lane, then back to the first output.
+    std::vector<uint8_t> blob(end);
+    const auto* q = ggml_get_type_traits(GGML_TYPE_MXFP4);
+    std::vector<float> up(h), down(ff);
+    up[0] = 1.f;
+    down.back() = 1.f;
+    q->from_float_ref(up.data(), blob.data() + (size_t) (ff - 1) * f.up_row, h);
+    q->from_float_ref(down.data(), blob.data() + mid, ff);
+    std::vector<float> x(h), out[2] = {std::vector<float>(h, -1.f), std::vector<float>(h, -1.f)};
+    std::vector<uint8_t> act[2] = {std::vector<uint8_t>(f.act_bytes), std::vector<uint8_t>(f.act_bytes)};
+    cpu::ExpertJobMulti job{};
+    job.blob = blob.data();
+    job.nt = 2;
+    for (int t = 0; t < 2; ++t) {
+        x[0] = t == 0 ? 1.f : -1.f;
+        cpu::native_quant_act(f, x.data(), act[t].data());
+        job.nact[t] = act[t].data();
+        job.out[t] = out[t].data();
+    }
+    cpu::ExpertPool pool(2);
+    pool.run_split_multi_native(f, &job, 1, true);
+    const double capped = cap * std::tanh(1.0 / cap);
+    if (!(std::abs(out[0][0] - capped * capped) < 0.03) ||
+        !std::all_of(out[0].begin() + 1, out[0].end(), [](float v) { return v == 0.f; }) ||
+        !std::all_of(out[1].begin(), out[1].end(), [](float v) { return v == 0.f; })) {
+        std::printf("FAIL: wide gateless MXFP4 pool disagrees with sparse reference (first output %.6f)\n", out[0][0]);
+        return false;
+    }
+    std::printf("wide gateless MXFP4 pool: 768 x 4096, 2 tokens, sparse reference passed\n");
+    return true;
+}
+
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -135,6 +181,7 @@ int main(int argc, char** argv) {
         std::printf("pool_native_test SKIPPED: this CPU lacks AVX2\n");
         return 0;
     }
+    if (!wide_gateless_mxfp4()) return 1;
     std::vector<Format> formats;
     for (auto g : {std::pair<int, int>{22, 20}, {18, 20}, {21, 20}, {23, 20}, {22, 42}, {21, 42}, {42, 20}, {42, 42}, {40, 40}}) {
         Format fm;
