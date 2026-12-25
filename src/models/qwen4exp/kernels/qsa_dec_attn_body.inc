@@ -1000,6 +1000,24 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
         const bool live = g < nr && g < RP;
         const int row = r0 + (live ? g : 0);
         const int n_ids = __ldg(a.steps + (size_t) row * kStepCount + kStepWidth);
+#if defined(__gfx1200__) || defined(__gfx1201__)
+        using v8f32_g12 = float __attribute__((ext_vector_type(8)));
+        using vf16_g12 = _Float16 __attribute__((ext_vector_type(8)));
+        const int g12_row = lane & 15, g12_half = lane >> 4;
+        vf16_g12 qf_g12[HD / 16];
+        {
+            const float* q_g =
+                a.q + ((size_t) row * (a.n_kv_heads * G) + kvh * G + (g12_row < G ? g12_row : 0)) * HD + g12_half * 8;
+#pragma unroll
+            for (int k = 0; k < HD / 16; ++k) {
+                _Float16 qh[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    qh[j] = g12_row < G ? (_Float16) __ldg(q_g + 16 * k + j) : (_Float16) 0.0f;
+                __builtin_memcpy(&qf_g12[k], qh, 16);
+            }
+        }
+#else
         // the query heads as the B operand (dimensions x heads), fp16
         uint32_t qf[HD / 16][2];
         {
@@ -1012,6 +1030,7 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                 qf[k][1] = pack_h2(x1.x, x1.y);
             }
         }
+#endif
         for (int j = t; j < ntiles * VT; j += NT) {
             const int e = e0 + j;
             int r = -1;
@@ -1072,10 +1091,17 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
         };
         constexpr float SL2 = 1.4426950408889634f / 16.0f;   // log2(e) / sqrt(head_dim)
         const float NEG = -INFINITY;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+        v8f32_g12 acc_g12[HD / 16];
+#pragma unroll
+        for (int n = 0; n < HD / 16; ++n) acc_g12[n] = (v8f32_g12){0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float m_g12 = NEG, l_g12 = 0.0f;
+#else
         float acc[HD / 16][4];
 #pragma unroll
         for (int n = 0; n < HD / 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
         float m_run[2] = {NEG, NEG}, l_run[2] = {0.0f, 0.0f};   // heads 2 lid and 2 lid + 1, log2 domain
+#endif
         __syncthreads();   // the span's rows
         // commit groups K0 V0 K1 V1 ...: tile j's K is group 2 j, its V group 2 j + 1
         const int pro = min(STG, ntiles);
@@ -1097,6 +1123,68 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                 stage(i + STG, true);
                 cp_async_commit();
             }
+#if defined(__gfx1200__) || defined(__gfx1201__)
+            vf16_g12 pf_g12 = {(_Float16) 0.0f, (_Float16) 0.0f, (_Float16) 0.0f, (_Float16) 0.0f,
+                               (_Float16) 0.0f, (_Float16) 0.0f, (_Float16) 0.0f, (_Float16) 0.0f};
+            float al_g12 = 1.0f;
+            if (live) {
+                v8f32_g12 sq = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                for (int k = 0; k < HD / 16; ++k) {
+                    const uint4 ku = *reinterpret_cast<const uint4*>(&sm.tile[w * 16 + g12_row][k * 16 + g12_half * 8]);
+                    vf16_g12 ak;
+                    __builtin_memcpy(&ak, &ku, 16);
+                    sq = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ak, qf_g12[k], sq);
+                }
+                const int kb = e0 + i * VT + w * 16 + g12_half * 8;
+                float xv[8], mx = NEG;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const bool v = (kb + j < n_ids) && (sm.row[i * VT + w * 16 + g12_half * 8 + j] >= 0);
+                    xv[j] = v ? sq[j] * SL2 : NEG;
+                    mx = fmaxf(mx, xv[j]);
+                }
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 16));
+                const float mn = fmaxf(m_g12, mx);
+                const float b = mn == NEG ? 0.0f : mn;
+                al_g12 = mn == NEG ? 1.0f : v_ex2(m_g12 - mn);
+                m_g12 = mn;
+                _Float16 ph[8];
+                float psum = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float pv = v_ex2(xv[j] - b);
+                    psum += pv;
+                    ph[j] = (_Float16) pv;
+                }
+                l_g12 = fmaf(l_g12, al_g12, psum);
+                __builtin_memcpy(&pf_g12, ph, 16);
+            }
+            v_wait(issued + (more ? 1 : 0) - (2 * i + 2));
+            __syncthreads();   // the K tile read, V's codes here
+            expand(i, false);
+            __syncthreads();
+            if (more) {
+                stage(i + STG, false);
+                cp_async_commit();
+            }
+            if (live) {
+                if (__any_sync(0xffffffffu, al_g12 != 1.0f)) {
+#pragma unroll
+                    for (int n = 0; n < HD / 16; ++n) acc_g12[n] *= al_g12;
+                }
+#pragma unroll
+                for (int n = 0; n < HD / 16; ++n) {
+                    _Float16 vh[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        vh[j] = static_cast<_Float16>(sm.tile[w * 16 + g12_half * 8 + j][n * 16 + g12_row]);
+                    vf16_g12 av;
+                    __builtin_memcpy(&av, vh, 16);
+                    acc_g12[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, pf_g12, acc_g12[n]);
+                }
+            }
+#else
             uint32_t pb[2] = {0u, 0u};
             float al[2] = {1.0f, 1.0f};
             if (live) {
@@ -1181,7 +1269,49 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                     mma_16816(acc[n], af, pb[0], pb[1]);
                 }
             }
+#endif
         }
+#if defined(__gfx1200__) || defined(__gfx1201__)
+        l_g12 += __shfl_xor_sync(0xffffffffu, l_g12, 16);
+        VCombine<RP>& cb = *reinterpret_cast<VCombine<RP>*>(smem_raw);
+        __syncthreads();   // every tile read
+        if (live && w == 1 && g12_row < G) {
+#pragma unroll
+            for (int n = 0; n < HD / 16; ++n) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    cb.acc[g][g12_row][16 * n + g12_half * 8 + j] = acc_g12[n][j];
+            }
+            if (g12_half == 0) {
+                cb.m[g][g12_row] = m_g12;
+                cb.l[g][g12_row] = l_g12;
+            }
+        }
+        __syncthreads();
+        if (!live || w != 0 || g12_row >= G) return;
+        const float m1 = cb.m[g][g12_row], l1 = cb.l[g][g12_row];
+        const float mc = fmaxf(m_g12, m1);
+        const float w0 = l_g12 > 0.0f ? v_ex2(m_g12 - mc) : 0.0f;
+        const float w1 = l1 > 0.0f ? v_ex2(m1 - mc) : 0.0f;
+        l_g12 = fmaf(l1, w1, l_g12 * w0);
+        float* part_acc = a.scratch + (size_t) row * (size_t) a.stride;
+        float* part_m = part_acc + (size_t) a.n_chunks * a.n_kv_heads * G * HD;
+        float* part_l = part_m + (size_t) a.n_chunks * a.n_kv_heads * G;
+        const int slot = kvh * a.n_chunks + span;
+        float* pa = part_acc + (size_t) slot * G * HD;
+#pragma unroll
+        for (int n = 0; n < HD / 16; ++n) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int d = 16 * n + g12_half * 8 + j;
+                pa[g12_row * HD + d] = fmaf(cb.acc[g][g12_row][d], w1, acc_g12[n][j] * w0);
+            }
+        }
+        if (g12_half == 0) {
+            part_m[slot * G + g12_row] = mc;
+            part_l[slot * G + g12_row] = l_g12;
+        }
+#else
 #pragma unroll
         for (int o = 4; o <= 16; o <<= 1) {
             l_run[0] += __shfl_xor_sync(0xffffffffu, l_run[0], o);
@@ -1233,6 +1363,7 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
             part_l[slot * G + 2 * lid] = l_run[0];
             part_l[slot * G + 2 * lid + 1] = l_run[1];
         }
+#endif
     }
 }
 
