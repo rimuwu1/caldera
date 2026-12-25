@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -33,7 +34,8 @@ public:
     bool stage(const Geometry& g, int fd, const TensorFind& find, std::string& err);
     bool staged() const { return impl_ != nullptr; }
     const Geometry& geometry() const;
-    void set_lender(basalt::vision::RegionLender lender);
+    /// Use the supplied device scratch in place until release. Only ask for room when the region outgrows it.
+    void set_lender(basalt::vision::RegionLender lender, std::span<uint8_t> scratch = {});
     uint64_t weights_bytes() const;
     /// The device bytes of the region for a picture of `cells` cells (default the largest picture).
     uint64_t region_bytes(int cells = 0) const;
