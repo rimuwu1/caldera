@@ -97,13 +97,15 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
         for (const uint64_t c : v) n += (c + 15) & ~(uint64_t) 15;
         return n;
     };
-    const uint64_t fixed = main ? pool_fixed_bytes(g, drafter) : 0, full_b = stride(full), ring_b = stride(ring);
+    const uint64_t fixed = main ? pool_fixed_bytes(g, drafter) : 0, ring_b = stride(ring);
     core::KvFloorShape s;
     s.plan.slots = std::max(sessions, 1);
     s.plan.context = context;
     s.plan.conv = [=](int64_t p) {
-        return core::kv_pages(fixed, gran) + core::kv_pages((uint64_t) std::min(p, context) * full_b, gran) +
-               core::kv_pages((uint64_t) std::min(p, ring_cap) * ring_b, gran);
+        int64_t pages = core::kv_pages(fixed, gran) + core::kv_pages((uint64_t) std::min(p, ring_cap) * ring_b, gran);
+        const uint64_t np = (uint64_t) std::min(p, context);
+        for (const uint64_t c : full) pages += core::kv_pages(np * c, gran);
+        return pages;
     };
     return s;
 }

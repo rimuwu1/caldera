@@ -155,15 +155,14 @@ bool Session::init(std::string& err) {
     for (int card = 0; card < m_.cut().cards(); ++card) {
         const core::OnDevice on(m_.device_of(card));
         core::PooledKv& pooled = pooled_[(size_t) card];
-        std::vector<void*> full_at, ring_at;
-        int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
+        std::vector<void*> ring_at;
+        int64_t ring_cs = 0, ring_cap = 0;
         {
             std::vector<uint64_t> full, ring;
             pool_cells(g_, m_.kv_type(), full, ring, ring_cap, m_.cut().begin(card), m_.cut().end(card));
-            if (!full.empty() && (full_cs = pooled.add_cells(full, m_.context(), full_at, err)) == 0) return false;
             if (!ring.empty() && (ring_cs = pooled.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
         }
-        size_t full_next = 0, ring_next = 0;
+        size_t ring_next = 0;
         for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l) {
             SegKv& c = caches_[(size_t) l];
             if (g_.swa[(size_t) l]) {
@@ -172,10 +171,13 @@ bool Session::init(std::string& err) {
                 c.v = ring_at[ring_next++];
                 c.cs = c.vcs = ring_cs;
             } else {
+                const uint64_t cb = kv_cell_bytes(layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd);
                 c.cap = m_.context();
-                c.k = full_at[full_next++];
-                c.v = full_at[full_next++];
-                c.cs = c.vcs = full_cs;
+                c.k = pooled.add(cb, m_.context(), err);
+                if (!c.k) return false;
+                c.v = pooled.add(cb, m_.context(), err);
+                if (!c.v) return false;
+                c.cs = c.vcs = (int64_t) cb;
             }
         }
         pooled.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it

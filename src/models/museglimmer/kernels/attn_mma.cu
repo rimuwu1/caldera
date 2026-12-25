@@ -885,7 +885,7 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
     // a window's rows share their tiles: kDecRows (or 8/16 on HIP) rows of one segment a block (including tree prefix sharing)
 #if defined(__HIPCC__)
-    const int rg = (rows > 1 && d.kv.at.n == 0) ? (rows > 8 ? 16 : rows > 4 ? 8 : kDecRows) : 1;
+    const int rg = (rows > 1 && d.kv.at.n == 0) ? (rows > 4 ? 8 : kDecRows) : 1;
     const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
     if (rg == 16) launch<16>(a, rows, grid, st);
     else if (rg == 8) launch<8>(a, rows, grid, st);
