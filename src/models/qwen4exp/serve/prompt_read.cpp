@@ -1,6 +1,8 @@
 // src/models/qwen4exp/serve/prompt_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
 // memory of its own, and gives them back.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/host_plan.hpp"
+#include "basalt/core/loader.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "prompt_read.hpp"
 #include "slot_read.hpp"
@@ -98,6 +100,62 @@ bool PromptRead::refill_one(PfPart& p, std::string& e) {
         p.lent_chunk = 0;
         ov_copied = false;
         return true;
+    }
+    // Use the parallel startup NVMe loader for non-resident lent experts (instead of serial mmap page faults).
+    if (rt_.srcp == &rt_.src) {
+        std::vector<std::pair<int32_t, int32_t>> pairs;
+        std::vector<int32_t> slots;
+        pairs.reserve(p.lent.size());
+        slots.reserve(p.lent.size());
+        for (const auto& [i, slot] : p.lent) {
+            const int64_t layer = i / rt_.g.n_expert, ex = i % rt_.g.n_expert;
+            if (rt_.src.resident_blob(layer, ex) == nullptr) {
+                pairs.emplace_back((int32_t) layer, (int32_t) ex);
+                slots.push_back(slot);
+            }
+        }
+        if (!pairs.empty()) {
+            const basalt::core::OnDevice on(p.dev);
+            const int dev = p.dev >= 0 ? p.dev : 0;
+            const auto& lay = basalt::kernels::cpu::expert_layout();
+            std::string ferr;
+            basalt::core::LoadPlan reads;
+            basalt::core::Loader loader;
+            bool ok = basalt::core::plan_cache_slots(reads, rt_.src, *p.cache, dev, pairs.data(), slots.data(),
+                                                     (int64_t) pairs.size(), ferr);
+            if (ok) {
+                // Rebuild with count = 0 so serving refills never inflate boot's LoadProgress total.
+                basalt::core::LoadPlan quiet;
+                for (const auto& f : reads.files()) {
+                    if (f.fd >= 0) (void) quiet.file_fd(f.fd);
+                    else (void) quiet.file(f.path);
+                }
+                for (basalt::core::LoadItem item : reads.items()) {
+                    item.count = 0;
+                    quiet.add(item);
+                }
+                ok = loader.run(quiet, ferr);
+            }
+            if (ok) {
+                for (const auto& [i, slot] : p.lent) {
+                    const int64_t layer = i / rt_.g.n_expert, ex = i % rt_.g.n_expert;
+                    const uint8_t* b = rt_.src.resident_blob(layer, ex);
+                    if (b != nullptr) {
+                        const int64_t nb = (int64_t) lay.blob_size(layer, ex);
+                        if (!p.cache->fill_slot_queued(slot, b, ferr, nb)) { ok = false; break; }
+                    }
+                }
+                if (ok) ok = p.cache->sync_queued(ferr);
+            }
+            if (ok) {
+                for (const auto& [i, slot] : p.lent) rt_.host_res[(size_t) i] = slot;
+                p.lent.clear();
+                p.lent_chunk = 0;
+                return true;
+            }
+            e = "prompt refill loader: " + ferr;
+            return false;
+        }
     }
     return refill_issue(p, e) && refill_wait(p, e);
 }
