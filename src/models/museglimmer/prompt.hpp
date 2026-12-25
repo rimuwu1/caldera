@@ -72,7 +72,7 @@ private:
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
     void project_tap(int j, int rows, cudaStream_t st);
     struct Carve;
-    void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false);
+    void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, bool force_blas = false);
     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
     /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
@@ -92,6 +92,7 @@ private:
     uint16_t* wb_ = nullptr;                                    // product's (the drafter's matrices)
     static constexpr size_t kBlasWorkspace = 32u << 20;
     void* blas_ = nullptr;                                      // cublasHandle_t
+    bool need_blas_ = false;                                    // true when drafter taps need rocBLAS/cuBLAS fallback
     std::unique_ptr<MainCardBlas> main_bits_;                   // [split] on a later card: the main card's algorithms
     PromptPath* main_ = nullptr;                                // [split] on a later card: the main card's path, its taps' home
     cudaStream_t main_st_ = nullptr;

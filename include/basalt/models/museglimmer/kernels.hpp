@@ -220,6 +220,8 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// out[r][i] = cap * tanh(in[r][i] * mult / cap) for i < n: the head's rows (`ld_in` apart, its padding rows left out)
 /// into the logits (`n` apart).
 void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream);
+/// True when the active device supports the fused gfx12 BF16/NVFP4 WMMA drafter GEMM kernels (runtime arch check on HIP).
+bool bf16_gemm_scaled_supported();
 /// y[t * ld + r] = (*scale) * sum_k w[r * K + k] * act[t * K + k] (BF16 inputs, FP32 accum, device scalar scale).
 /// Native gfx12 WMMA implementation on HIP so DFlash-2 prompt taps never initialize rocBLAS (~2.4 GiB WDDM memory).
 bool bf16_gemm_scaled(int rows, int cols, int K, const float* scale, const void* w, const void* act, float* y, int64_t ld, void* stream);

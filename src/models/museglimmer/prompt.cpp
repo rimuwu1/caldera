@@ -36,7 +36,7 @@ struct PromptPath::Carve {
     }
 };
 
-void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq) {
+void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, bool force_blas) {
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
@@ -78,11 +78,11 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq)
     }
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
-#if !defined(BASALT_BACKEND_HIP)
-        wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
-        blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
-        zero_ = c.take<float>(1);
-#endif
+        if (force_blas || !bf16_gemm_scaled_supported()) {
+            wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
+            blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
+            zero_ = c.take<float>(1);
+        }
         dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
     }
 }
@@ -126,20 +126,18 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         err = "cannot create the prompt path's stream";
         return false;
     }
-    if (use_draft
-#if defined(BASALT_BACKEND_HIP)
-        && m.cut().split()
-#endif
-    ) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const bool later_split = m.cut().split() && dev != m.device();
+    need_blas_ = use_draft && (!bf16_gemm_scaled_supported() || later_split);
+    if (need_blas_) {
         cublasHandle_t h = nullptr;
         if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
             err = "cannot open cuBLAS for the prompt path";
             return false;
         }
         blas_ = h;
-        int dev = 0;
-        cudaGetDevice(&dev);
-        if (m.cut().split() && dev != m.device()) {   // [split] a later card: its products take the main card's algorithms
+        if (later_split) {   // [split] a later card: its products take the main card's algorithms
             main_bits_ = std::make_unique<MainCardBlas>();
             if (!main_bits_->init(m.device(), err)) return false;
             bool ok = cudaEventCreateWithFlags(&tap_sent_, cudaEventDisableTiming) == cudaSuccess;
@@ -169,7 +167,7 @@ bool PromptPath::unpark(std::string& err) {
     const bool use_draft = m_->has_drafter();
     const bool has_stq = m_->pack().has_stq;
     Carve c;
-    layout(c, m_->geo(), use_draft, has_stq);
+    layout(c, m_->geo(), use_draft, has_stq, need_blas_);
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
@@ -177,7 +175,7 @@ bool PromptPath::unpark(std::string& err) {
         return false;
     }
     c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo(), use_draft, has_stq);
+    layout(c, m_->geo(), use_draft, has_stq, need_blas_);
     if (zero_) cudaMemset(zero_, 0, sizeof(float));
     return true;
 }

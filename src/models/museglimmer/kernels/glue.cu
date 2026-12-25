@@ -12,6 +12,8 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -470,8 +472,35 @@ __global__ void __launch_bounds__(256) bf16_gemm_scaled_nvfp4_gfx12_kernel(
 }  // namespace
 #endif
 
+bool bf16_gemm_scaled_supported() {
+#if defined(BASALT_BACKEND_HIP)
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static std::atomic<int> cache[64];  // 0 = unknown, 1 = non-gfx12, 2 = gfx12
+    if (dev >= 0 && dev < 64) {
+        const int v = cache[dev].load(std::memory_order_relaxed);
+        if (v != 0) return v == 2;
+    }
+    hipDeviceProp_t prop{};
+    const bool arch_ok = hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+                         (std::strncmp(prop.gcnArchName, "gfx1200", 7) == 0 ||
+                          std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0) &&
+                         (prop.gcnArchName[7] == '\0' || prop.gcnArchName[7] == ':');
+    const bool ok = arch_ok;
+    (void) hipGetLastError();
+    if (dev >= 0 && dev < 64) cache[dev].store(ok ? 2 : 1, std::memory_order_relaxed);
+    return ok;
+#else
+    return false;
+#endif
+}
+
 bool bf16_gemm_scaled(int rows, int cols, int K, const float* scale, const void* w, const void* act, float* y, int64_t ld, void* stream) {
 #if defined(BASALT_BACKEND_HIP)
+    if (!bf16_gemm_scaled_supported()) return false;
     if (rows <= 0 || cols <= 0 || K <= 0) return true;
     const dim3 grd((unsigned) ((cols + 63) / 64), (unsigned) ((rows + 63) / 64));
     bf16_gemm_scaled_gfx12_kernel<<<grd, dim3(256), 0, (cudaStream_t) stream>>>(
@@ -486,6 +515,7 @@ bool bf16_gemm_scaled(int rows, int cols, int K, const float* scale, const void*
 
 bool bf16_gemm_scaled_nvfp4(int rows, int cols, int K, const float* scale, const uint8_t* w_planes, const void* act, float* y, int64_t ld, void* stream) {
 #if defined(BASALT_BACKEND_HIP)
+    if (!bf16_gemm_scaled_supported()) return false;
     if (rows <= 0 || cols <= 0 || K <= 0) return true;
     if (!bk::nvfp4p::fits(cols, K)) return false;
     const dim3 grd((unsigned) ((cols + 63) / 64), (unsigned) ((rows + 63) / 64));
