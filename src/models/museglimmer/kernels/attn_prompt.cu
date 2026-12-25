@@ -85,8 +85,9 @@ struct PromptArgsHip {
     int big, split, small, cells;
 };
 
-template <int KF>
-__global__ void __launch_bounds__(kHipThreads, 3) attn_prompt_hip_kernel(const PromptArgsHip a, int rows) {
+template <int KF, int WARPS = kHipWarps, int MIN_BLK = 3>
+__global__ void __launch_bounds__(WARPS * 32, MIN_BLK) attn_prompt_hip_kernel(const PromptArgsHip a, int rows) {
+    constexpr int kThreads = WARPS * 32;
     using v8f32 = float __attribute__((ext_vector_type(8)));
 #if defined(__gfx1200__) || defined(__gfx1201__)
     using vf16 = _Float16 __attribute__((ext_vector_type(8)));
@@ -104,7 +105,7 @@ __global__ void __launch_bounds__(kHipThreads, 3) attn_prompt_hip_kernel(const P
     const int l_row = lane & 15, half = lane >> 4;
 
     const int b = blockIdx.x, n_kv = sh.n_kv, big = b < a.big, j_blk = big ? b / n_kv : (b - a.big) / n_kv;
-    const int h = b % n_kv, top = big ? rows : a.split, per = big ? 16 * kHipWarps / G : a.small;
+    const int h = b % n_kv, top = big ? rows : a.split, per = big ? 16 * WARPS / G : a.small;
     const int last = top - 1 - j_blk * per, first = max(0, top - (j_blk + 1) * per);
     const int P = last - first + 1;
     const int kmax = (int) a.pos0 + last, kmin = W > 0 ? max(0, (int) a.pos0 + first - W + 1) : 0;
@@ -184,13 +185,14 @@ __global__ void __launch_bounds__(kHipThreads, 3) attn_prompt_hip_kernel(const P
 
     const auto load_tile = [&](int tile) {
         constexpr int per_row = HD / 8; // 16
-        constexpr int kItems = kHipKeys * per_row / kHipThreads; // 4
+        static_assert((kHipKeys * per_row) % kThreads == 0, "tile must divide threads evenly");
+        constexpr int kItems = kHipKeys * per_row / kThreads; // 4 (W=4), 2 (W=8), 1 (W=16)
         const int c0 = cell0(tile);
         const uint8_t* kbase_p = static_cast<const uint8_t*>(cache.k);
         const uint8_t* vbase_p = static_cast<const uint8_t*>(cache.v);
 #pragma unroll
         for (int u = 0; u < kItems; ++u) {
-            const int x = tid + u * kHipThreads;
+            const int x = tid + u * kThreads;
             const int j = x / per_row, c = x - j * per_row;
             const int cell = c0 + j;
             const bool ok = cell < a.cells;
@@ -500,11 +502,12 @@ __global__ void __launch_bounds__(kHipThreads, 3) attn_prompt_hip_kernel(const P
     }
 }
 
+template <int WARPS>
 int shape_hip(PromptArgsHip& a, int rows, int G) {
     int dev = 0, sms = 1;
     (void) cudaGetDevice(&dev);
     (void) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-    const int n_kv = a.sh.n_kv, per = 16 * kHipWarps / G, full = n_kv * ((rows + per - 1) / per);
+    const int n_kv = a.sh.n_kv, per = 16 * WARPS / G, full = n_kv * ((rows + per - 1) / per);
     const int big = full / sms * sms / n_kv * n_kv;
     const int covered = std::min(rows, big / n_kv * per);
     a.big = big, a.split = rows - covered;
@@ -513,7 +516,7 @@ int shape_hip(PromptArgsHip& a, int rows, int G) {
     return big + n_kv * ((a.split + a.small - 1) / a.small);
 }
 
-template <int KF>
+template <int KF, int WARPS = kHipWarps, int MIN_BLK = 3>
 void launch_hip(PromptArgsHip a, int rows, int G, cudaStream_t st) {
     static_assert(kHipSmemBytes <= 64 * 1024, "fits in 64 KiB LDS");
     SegKv& kv = a.kv;
@@ -523,10 +526,20 @@ void launch_hip(PromptArgsHip a, int rows, int G, cudaStream_t st) {
     if (a.sh.window > 0 && kv.cap % kHipKeys != 0)
         throw std::runtime_error("museglimmer attn_prompt: a ring of part tiles (ring_cells)");
     a.cells = (int) std::min<int64_t>(kv.cap, a.pos0 + rows);
-    const dim3 grid((unsigned) shape_hip(a, rows, G));
-    const auto kernel = attn_prompt_hip_kernel<KF>;
+    const dim3 grid((unsigned) shape_hip<WARPS>(a, rows, G));
+    const auto kernel = attn_prompt_hip_kernel<KF, WARPS, MIN_BLK>;
     (void) cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kHipSmemBytes);
-    bk::launch_pdl(kernel, grid, dim3(kHipThreads), kHipSmemBytes, st, a, rows);
+    bk::launch_pdl(kernel, grid, dim3(WARPS * 32), kHipSmemBytes, st, a, rows);
+}
+
+template <int KF>
+void launch_hip_dispatch(PromptArgsHip a, int rows, int G, cudaStream_t st) {
+    // Wider 8-warp query tile on long global attention halves KV cache re-reads (same 18,944 B LDS, +13.1% at 121K).
+    if (a.sh.window == 0 && rows >= 256) {
+        launch_hip<KF, 8, 2>(a, rows, G, st);
+        return;
+    }
+    launch_hip<KF, 4, 3>(a, rows, G, st);
 }
 
 // Decode one global NVFP4 cache [0..cells-1] into contiguous [cells][n_kv][HD] FP16 planes once per layer.
@@ -1079,11 +1092,11 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
         a.kv.k = p.stage_k;
         a.kv.v = p.stage_v;
         a.kv.cs = a.kv.vcs = (int64_t) p.sh.n_kv * HD * sizeof(__half);
-        launch_hip<F16>(a, rows, G, st);
-    } else if (p.kv_type == KvType::F16) launch_hip<F16>(a, rows, G, st);
-    else if (p.kv_type == KvType::I8) launch_hip<I8>(a, rows, G, st);
-    else if (p.kv_type == KvType::N4) launch_hip<N4>(a, rows, G, st);
-    else launch_hip<F8>(a, rows, G, st);
+        launch_hip_dispatch<F16>(a, rows, G, st);
+    } else if (p.kv_type == KvType::F16) launch_hip_dispatch<F16>(a, rows, G, st);
+    else if (p.kv_type == KvType::I8) launch_hip_dispatch<I8>(a, rows, G, st);
+    else if (p.kv_type == KvType::N4) launch_hip_dispatch<N4>(a, rows, G, st);
+    else launch_hip_dispatch<F8>(a, rows, G, st);
 #else
     // a block's 16 * kConsumers rows are whole positions' heads
     // an int8 cell's scales of every head in the 16 bytes a row stages
