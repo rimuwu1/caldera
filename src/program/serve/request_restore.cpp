@@ -76,6 +76,12 @@ void Request::respell_prompt() {
     runtime_.cur = ids;
     basalt::log::info("basalt serve", "prompt kept the ids of %s from token %lld on: the same bytes in other pieces "
                       "(%+lld tokens)", from.c_str(), (long long) at, (long long) (grown - n));
+    const int64_t delta = grown - n;
+    if (delta != 0 && !runtime_.req_imgs.empty()) {
+        for (ImgKey& im : runtime_.req_imgs)
+            if (im.start >= meet.resume) im.start += delta;
+        shift_media_offsets(delta);
+    }
     n = grown;
 }
 

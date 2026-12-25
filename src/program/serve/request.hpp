@@ -162,6 +162,8 @@ protected:
     bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();
+    /// Shift request-local media block offsets after respelling changes the prompt length.
+    virtual void shift_media_offsets(int64_t) {}
     Flow restore();
     Flow parse();
     Flow prepare_prompt();
