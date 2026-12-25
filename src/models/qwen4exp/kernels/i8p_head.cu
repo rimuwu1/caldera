@@ -421,6 +421,24 @@ void launch_cols(const uint8_t* w, const float* sw, Act x, float* y, int n_rows,
     }
 }
 
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+bool launch_head_wide_gfx12(const uint8_t* w, const float* sw, Act x, float* y, int n_rows, int ncols, cudaStream_t s) {
+    if (ncols != 9 && ncols != 10) return false;
+    int screen = 0, grid = 0;
+    bool is_gfx12 = false;
+    if (ncols == 9) grids<9>(screen, grid, is_gfx12);
+    else grids<10>(screen, grid, is_gfx12);
+    if (!is_gfx12) return false;
+    if (ncols == 9)
+        launch_pdl(i8p_rows_kernel<9>, dim3((unsigned) grid), dim3(NT), 0, s, w, sw, x.codes, x.scales, y, n_rows, n_rows,
+                   (const int32_t*) nullptr, 0, (const int*) nullptr, (const VScratch*) nullptr);
+    else
+        launch_pdl(i8p_rows_kernel<10>, dim3((unsigned) grid), dim3(NT), 0, s, w, sw, x.codes, x.scales, y, n_rows, n_rows,
+                   (const int32_t*) nullptr, 0, (const int*) nullptr, (const VScratch*) nullptr);
+    return true;
+}
+#endif
+
 // one block of NT threads per WPB rows, a warp a row: the row read whole, then written back as planes
 __global__ void __launch_bounds__(NT) i8p_pack_kernel(uint8_t* __restrict__ w, int64_t n) {
     const int lane = threadIdx.x & 31;
@@ -482,6 +500,12 @@ void i8p_head(const void* planes, int n_in, int n_out, const void* x_key, int nc
     if (ncols <= kCols)
         launch_cols((const uint8_t*) planes, row_scales(planes, n_out), x, y, n_out, n_out, nullptr, ncols, nullptr, nullptr,
                     (cudaStream_t) stream);
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    else if (launch_head_wide_gfx12((const uint8_t*) planes, row_scales(planes, n_out), x, y, n_out, ncols,
+                                    (cudaStream_t) stream)) {
+        // single streaming exact pass on gfx12 avoids prefill/i8_gemm planes overhead for T=9,10
+    }
+#endif
     else {   // a wider window on the int8 tensor cores: prefill/i8_gemm's product, its stages decoded from the planes
         const basalt::prefill::i8::Segment seg{planes, n_out, y, n_out, nullptr, true};
         basalt::prefill::i8::gemm_segmented(&seg, 1, n_in, w8a8_act(x_key, n_in, ncols), ncols,

@@ -729,6 +729,158 @@ void launch_mma_gfx11(int ncols, const void* w0, float* y0, int n0, const void* 
                dim3((unsigned) ((n0 + n1) / BM), (unsigned) ((ncols + BN - 1) / BN)),
                dim3(32 * WM * WN), (size_t) bytes, s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x, ncols);
 }
+
+// Native gfx12 (RDNA 4) Wave32 int8 WMMA version of dense_sk_mma_kernel: zero ds_bpermute / ldsm_x4 shuffles,
+// bitwise identical Chain<CH> reduction order.
+template <int CH, int BM, int BN, int WM, int WN, int ST>
+__global__ void __launch_bounds__(32 * WM * WN) dense_sk_wmma_gfx12_kernel(
+    const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
+    const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
+    const uint8_t* __restrict__ x, int ncols) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using C = Chain<CH>;
+    using S = Steps<CH>;
+    using v2i32 = int __attribute__((ext_vector_type(2)));
+    using v8i32 = int __attribute__((ext_vector_type(8)));
+    constexpr int NT = 32 * WM * WN, K = C::K, NB = C::NB, Q = C::Q, TM = BM / WM, TN = BN / WN, MI = TM / 16, NI = TN / 16;
+    constexpr int SPAN = 4 * kQ81B;
+    static_assert(TM % 16 == 0 && TN % 16 == 0, "gfx12 wmma tiles of 16 rows by 16 tokens");
+    extern __shared__ __align__(128) uint8_t smem[];
+    uint8_t* const sa = smem;
+    uint8_t* const sb = smem + ST * BM * 128;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int l_row = lane & 15, l_half = lane >> 4;
+    const int wr = warp / WN, wc = warp % WN;
+    const int r0 = blockIdx.x * BM;
+    const bool second = r0 >= n0;
+    const int row0 = second ? r0 - n0 : r0, n_out = second ? n1 : n0;
+    const uint8_t* wm = second ? w1 : w0;
+    const int tok0 = blockIdx.y * BN;
+    const uint8_t* wrow = wm + (size_t) row0 * K;
+    const int nvalid = min(BN, ncols - tok0);
+
+    auto load_a = [&](int st, int i) {
+        const int off = S::c(i) * 512 + S::h(i) * 128;
+        uint8_t* d = sa + st * BM * 128;
+#pragma unroll
+        for (int u = 0; u < BM * 8 / NT; ++u) {
+            const int e = tid + u * NT, r = e >> 3, j = e & 7;
+            *reinterpret_cast<uint4*>(d + sw(r, j)) = *reinterpret_cast<const uint4*>(wrow + (size_t) r * K + off + j * 16);
+        }
+    };
+    auto load_b = [&](int st, int i) {
+        const uint8_t* src = x + ((size_t) tok0 * NB + 4 * (4 * S::c(i) + S::h(i))) * kQ81B;
+        uint8_t* d = sb + st * BN * SPAN;
+        for (int e = tid; e < BN * (SPAN / 16); e += NT) {
+            const int n = e / (SPAN / 16), j = e - n * (SPAN / 16);
+            *reinterpret_cast<uint4*>(d + n * SPAN + j * 16) =
+                (n < nvalid) ? *reinterpret_cast<const uint4*>(src + (size_t) n * NB * kQ81B + j * 16) : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+
+#pragma unroll
+    for (int st = 0; st < ST - 1; ++st) load_a(st, st);
+    pdl_wait();
+    pdl_launch_dependents();
+#pragma unroll
+    for (int st = 0; st < ST - 1; ++st) load_b(st, st);
+    __syncthreads();
+
+    float acc[MI][NI][8], vh[MI][NI][8], pa[MI][NI][8], pb[MI][NI][8];
+#pragma unroll 1
+    for (int i = 0; i < S::N; ++i) {
+        const int st = i % ST, c = S::c(i), h = S::h(i);
+        if (c < Q) {
+#pragma unroll
+            for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+                for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) acc[mi][ni][e] = 0.0f;
+        }
+        const uint8_t* A = sa + st * BM * 128;
+        const uint8_t* B = sb + st * BN * SPAN;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            v2i32 va0[MI], va1[MI];
+#pragma unroll
+            for (int mi = 0; mi < MI; ++mi) {
+                const int r = wr * TM + mi * 16 + l_row;
+                __builtin_memcpy(&va0[mi], A + sw(r, 2 * k + 0) + l_half * 8, 8);
+                __builtin_memcpy(&va1[mi], A + sw(r, 2 * k + 1) + l_half * 8, 8);
+            }
+#pragma unroll
+            for (int ni = 0; ni < NI; ++ni) {
+                const uint8_t* bt = B + (wc * TN + ni * 16 + l_row) * SPAN + k * kQ81B;
+                const float s = __half2float(*reinterpret_cast<const __half*>(bt));
+                v2i32 vb0, vb1;
+                __builtin_memcpy(&vb0, bt + 4 + l_half * 8, 8);
+                __builtin_memcpy(&vb1, bt + 20 + l_half * 8, 8);
+#pragma unroll
+                for (int mi = 0; mi < MI; ++mi) {
+                    v8i32 d = {0, 0, 0, 0, 0, 0, 0, 0};
+                    d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, va0[mi], true, vb0, d, false);
+                    d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, va1[mi], true, vb1, d, false);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) acc[mi][ni][e] = fmaf(s, (float) d[e], acc[mi][ni][e]);
+                }
+            }
+        }
+        if (c + Q >= C::NC) {
+            const bool q0 = c % Q == 0, hl = c % Q == Q - 1;
+#pragma unroll
+            for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+                for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const float v = q0 ? acc[mi][ni][e] : vh[mi][ni][e] + acc[mi][ni][e];
+                        vh[mi][ni][e] = v;
+                        if (hl) {
+                            if (h == 0) pa[mi][ni][e] = v;
+                            else if (h == 1) pa[mi][ni][e] = pa[mi][ni][e] + v;
+                            else if (h == 2) pb[mi][ni][e] = v;
+                            else pa[mi][ni][e] = pa[mi][ni][e] + (pb[mi][ni][e] + v);
+                        }
+                    }
+        }
+        const int nx = i + ST - 1;
+        __syncthreads();
+        if (nx < S::N) {
+            load_a(nx % ST, nx);
+            load_b(nx % ST, nx);
+            __syncthreads();
+        }
+    }
+    float* y = second ? y1 : y0;
+    const float* rs = reinterpret_cast<const float*>(wm + (size_t) n_out * K);
+#pragma unroll
+    for (int mi = 0; mi < MI; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni) {
+            const int t = tok0 + wc * TN + ni * 16 + l_row;
+            if (t < ncols) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int r = row0 + wr * TM + mi * 16 + l_half * 8 + e;
+                    y[(size_t) t * n_out + r] = __fmul_rn(pa[mi][ni][e], __ldg(rs + r));
+                }
+            }
+        }
+    }
+#else
+    (void) w0; (void) y0; (void) n0; (void) w1; (void) y1; (void) n1; (void) x; (void) ncols;
+#endif
+}
+
+template <int CH, int BM, int BN, int WM, int WN, int ST>
+void launch_mma_gfx12(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
+    constexpr int bytes = ST * (BM * 128 + BN * 4 * kQ81B);
+    static_assert(bytes <= 64 * 1024, "gfx12 stages fit 64 KiB LDS");
+    launch_pdl(dense_sk_wmma_gfx12_kernel<CH, BM, BN, WM, WN, ST>,
+               dim3((unsigned) ((n0 + n1) / BM), (unsigned) ((ncols + BN - 1) / BN)),
+               dim3(32 * WM * WN), (size_t) bytes, s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x, ncols);
+}
 #endif
 
 template <int CH, int BM, int BN, int WM, int WN, int ST>
@@ -928,16 +1080,8 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
             return;
         }
         if (arch_major[dev] == 12) {
-            if (rows >= 4096 && by128) {
-                if (ncols <= 32) launch_mma<CH, 64, 32, 2, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-                else launch_mma<CH, 64, 64, 2, 4, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-            } else if (ncols <= 128) {
-                launch_mma<CH, 32, 32, 2, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-            } else if (rows >= 2048 && by128) {
-                launch_mma<CH, 64, 64, 2, 4, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-            } else {
-                launch_mma<CH, 64, 32, 2, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-            }
+            if (ncols <= 128) launch_mma_gfx12<CH, 64, 32, 2, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+            else launch_mma_gfx12<CH, 64, 64, 2, 4, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
             return;
         }
 #endif
