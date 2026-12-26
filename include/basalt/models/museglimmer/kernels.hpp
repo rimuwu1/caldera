@@ -16,10 +16,11 @@
 
 namespace basalt::models::museglimmer {
 
-constexpr int kRows = 16;          ///< rows of a decode window (one conversation's or a batch's): the products' columns
+constexpr int kRows = 16;          ///< rows of a neural draft window: DFlash-2's block width
+constexpr int kLookupRows = 64;    ///< widest solo greedy lookup/series verify window (#3855)
 constexpr int kBatchRows = 64;     ///< the widest batch window
 /// Rows of the batch windows of `sessions` sessions (model::batch_window_rows).
-constexpr int window_rows(int sessions) { return model::batch_window_rows(sessions, kRows, kBatchRows); }
+constexpr int window_rows(int sessions) { return sessions <= 1 ? kLookupRows : model::batch_window_rows(sessions, kRows, kBatchRows); }
 constexpr int kHeadDim = 128;      ///< every layer's head width
 constexpr int kMaxHeads = 32;      ///< query heads a layer may have
 constexpr int kMaxGroup = 16;      ///< query heads per key/value head

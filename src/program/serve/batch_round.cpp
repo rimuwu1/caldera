@@ -90,16 +90,53 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.from_grammar = false;
     w.n_neural = 0;
     w.match = 0;
+    basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
-        const int k = sl.sfx->propose(most - 1, sl.sbuf);
-        w.match = sl.sfx->last_match();
-        const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
-        if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
-            const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
-                                                           : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
-            if (pk.lookup) {
-                w.T = std::min(pk.t, most);
-                w.from_sfx = true;
+        const bool constrained = sl.guard != nullptr && sl.guard->on();
+        const bool wide_ok = lone_round && (sp.greedy || sp.temperature <= 0.0f) && !constrained && sl.lp_top < 0 && sl.bias.empty();
+        const int lookup_most = wide_ok
+            ? (int) std::min<int64_t>({(int64_t) std::min(64, std::max(s.max_window(), s.max_lookup_window())),
+                                       slot_context(b) - sl.p, (int64_t) limit,
+                                       own_limit > 0 ? (int64_t) own_limit : INT64_MAX})
+            : most;
+        if (wide_ok && text_tokenizer.loaded() && lookup_most >= basalt::spec::SuffixDrafter::LONG_ORDER + 1) {
+            const int64_t left = sl.max_new > 0 ? sl.max_new - sl.produced : (int64_t) lookup_most;
+            const int cap = (int) std::min<int64_t>(lookup_most, left) - 1;
+            if (cap >= basalt::spec::SuffixDrafter::LONG_ORDER) {
+                int sk = sl.sfx->propose_series(
+                    (size_t) std::max<int64_t>(0, sl.produced), cap, sl.sbuf,
+                    [this](int32_t id) { return token_bytes(id); },
+                    [this](std::string_view sv) { return text_tokenizer.whole_id(sv); },
+                    /*prompt_numbers=*/true);
+                if (!sk) {
+                    sk = sl.sfx->propose_fields(
+                        (size_t) std::max<int64_t>(0, sl.produced), cap, sl.sbuf,
+                        [this](int32_t id) { return token_bytes(id); },
+                        [this](std::string_view sv, std::vector<int32_t>& ids) {
+                            return text_tokenizer.encode_proposal(sv, ids) &&
+                                   std::all_of(ids.begin(), ids.end(),
+                                               [this](int32_t id) { return id >= 0 && id < n_vocab; });
+                        });
+                }
+                if (sk >= basalt::spec::SuffixDrafter::LONG_ORDER && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || is_tree)) {
+                    w.T = sk + 1;
+                    w.from_sfx = true;
+                    w.match = -1;
+                }
+            }
+        }
+        if (!w.from_sfx) {
+            const int rep_most = wide_ok ? std::min(lookup_most, 32) : most;
+            const int k = sl.sfx->propose(rep_most - 1, sl.sbuf);
+            w.match = sl.sfx->last_match();
+            const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
+            if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
+                const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
+                                                               : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
+                if (pk.lookup) {
+                    w.T = std::min(pk.t, rep_most);
+                    w.from_sfx = true;
+                }
             }
         }
     }
@@ -108,7 +145,6 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.win.assign((size_t) std::max(T, most), 0);
     w.win[0] = sl.x;
     std::copy(w.from_sfx ? sl.sbuf : sl.dr, (w.from_sfx ? sl.sbuf : sl.dr) + (T - 1), w.win.begin() + 1);
-    basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
     bool grammar_added = false;
     w.n_neural = w.from_sfx ? 0 : (T - 1);
     if (sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx)) {
@@ -463,7 +499,8 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             const Clock::time_point tw1 = w.tw1 != Clock::time_point{} ? w.tw1 : Clock::now();
             std::fprintf(f, "W %d %d %d %.3f %.3f %.3f", T, a, w.from_sfx ? 1 : 0, msd(w.round0, tw0), msd(tw0, tw1),
                          msd(tw1, Clock::now()));
-            for (int i = 0; i < T - 1; ++i) std::fprintf(f, " %.4f", (double) w.chance[i]);
+            const int n_ch = w.from_sfx ? 0 : std::min(T - 1, (int) std::size(w.chance));
+            for (int i = 0; i < n_ch; ++i) std::fprintf(f, " %.4f", (double) w.chance[i]);
             std::fputc('\n', f);
             if (fin != nullptr) std::fflush(f);
         }

@@ -1338,7 +1338,7 @@ public:
         hybrid_drafts_ = false;
         drafts_.assign((size_t) max_window(), 0);
         conf_.assign((size_t) max_window(), 0.0f);
-        sbuf_.assign((size_t) max_window(), 0);
+        sbuf_.assign((size_t) std::max(max_window(), rt_.session().max_lookup_window()), 0);
         if (rt_.sfx && (!in_slot || solo_req) && !sfx_sync_.consume_synced(ids32.size()))
             rt_.sfx->sync(ids32.data(), ids32.size());
     }
@@ -1354,6 +1354,7 @@ public:
         }
     }
     int max_window() const { return rt_.session().max_window(); }
+    int max_lookup_window() const { return std::max(max_window(), rt_.session().max_lookup_window()); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window() {
         if (n_draft_ > 0 && conf_[0] > 1.5f)
@@ -1371,9 +1372,11 @@ public:
     // expects more tokens per ms from it
     void lookup_window(int& T, bool& from_sfx, int& sfx_match) {
         if (!rt_.sfx || first_window || ppl != nullptr) return;
-        const int most = (int) std::min<int64_t>(max_window(), most_rows());
-        if (most < 2) return;
         const bool constrained = ppl != nullptr || (gguard && gguard->on());
+        const bool wide_ok = req_sp.greedy && !constrained && req_logprobs < 0 && !req_bias_present;
+        const int most_base = (int) std::min<int64_t>(max_window(), most_rows());
+        const int most = wide_ok ? (int) std::min<int64_t>(max_lookup_window(), most_rows()) : most_base;
+        if (most < 2) return;
         if (req_sp.greedy && !constrained && runtime_.text_tokenizer.loaded() &&
             most >= basalt::spec::SuffixDrafter::LONG_ORDER + 1) {
             const int64_t left = max_new > 0 ? max_new - produced_n : (int64_t) most;
@@ -1402,7 +1405,8 @@ public:
                 }
             }
         }
-        const int k = rt_.sfx->propose(most - 1, sbuf_.data());
+        const int rep_most = wide_ok ? std::min(most, 32) : most_base;
+        const int k = rt_.sfx->propose(rep_most - 1, sbuf_.data());
         sfx_match = rt_.sfx->last_match();
         const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
         const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
@@ -1451,7 +1455,8 @@ public:
         return 1;
     }
     int32_t* history_stage() {
-        history_.resize((size_t) std::max<int64_t>({(int64_t) max_verify_window(), (int64_t) rt_.session().prompt_fold_window(), n - fold_p0}) * hist_n);
+        history_.resize((size_t) std::max<int64_t>({(int64_t) max_verify_window(), (int64_t) max_lookup_window(),
+                                                    (int64_t) rt_.session().prompt_fold_window(), n - fold_p0}) * hist_n);
         return history_.data();
     }
     void upload_history(int) {}

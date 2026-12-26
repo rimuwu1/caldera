@@ -152,6 +152,10 @@ public:
     int max_verify_window() const override { return kRows; }
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
+    // solo greedy repeating/series verify can use up to kLookupRows (64) without growing DFlash-2's 16-row draft buffers (#3855)
+    int max_lookup_window() const override {
+        return m_.has_drafter() && !view_ && m_.sessions() == 1 && !m_.cut().split() ? kLookupRows : max_window();
+    }
     // prompt lookup and grammar drafts: any window's rows verify alike
     bool copy_drafts() const override { return max_window() > 1; }
     // drafter.cpp: the block drafter's drafts after `anchor`, the token at `pos`
