@@ -13,6 +13,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include <string>
 #include <vector>
 
@@ -95,6 +96,7 @@ struct Verifier::WindowRecorder {
     void flush_comb();
     int comb_columns(int64_t l) const;
     bool sh_read = false;   // the FFN read gave the shared expert its gate and q8_1 rows; post's combine gates it
+    kernels::KraterShared kr_sh{};   // non-zero n_tok: post runs shared + routed experts together in 2 launches (krater_moe)
     kernels::DmRouteArgs glue_ring;   // the ring's work for post's gate/up launch
 
     bool fuse_head_gr = false;

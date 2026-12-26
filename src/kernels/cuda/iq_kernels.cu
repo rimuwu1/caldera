@@ -64,6 +64,10 @@ __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     const uint32_t s = v ^ p << 7;
     return s * 0x01010101;
 }
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
+// the value of the first lane of each four (DPP quad_perm 0,0,0,0)
+__device__ __forceinline__ uint32_t kr_quad0(uint32_t v) { return __builtin_amdgcn_update_dpp(0u, v, 0x00, 0xf, 0xf, true); }
+#endif
 __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_t* table) {
     const uint32_t* table32 = (const uint32_t*) table;
 #if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
@@ -71,8 +75,9 @@ __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_
     const uint32_t t0 = table32[0], t1 = table32[1], t2 = table32[2], t3 = table32[3];
     const uint32_t lo_sel = u & 0x07070707u;
     const uint32_t hi_sel = (u >> 4) & 0x07070707u;
-    const uint32_t lo_m   = ((u >> 3) & 0x01010101u) * 0xFFu;
-    const uint32_t hi_m   = ((u >> 7) & 0x01010101u) * 0xFFu;
+    // selector bytes 0x0c / 0x0d are constants 0x00 / 0xff: sign masks without a 32-bit multiply
+    const uint32_t lo_m   = __builtin_amdgcn_perm(0u, 0u, ((u >> 3) & 0x01010101u) | 0x0C0C0C0Cu);
+    const uint32_t hi_m   = __builtin_amdgcn_perm(0u, 0u, ((u >> 7) & 0x01010101u) | 0x0C0C0C0Cu);
     const uint32_t low0   = __builtin_amdgcn_perm(t1, t0, lo_sel);
     const uint32_t high0  = __builtin_amdgcn_perm(t3, t2, lo_sel);
     const uint32_t low1   = __builtin_amdgcn_perm(t1, t0, hi_sel);
@@ -4090,6 +4095,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         grouped_impl<Act::Plain>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1, scratch,
                                  out, stream, grid_groups, 0.0f);
 }
+
+#include "krater_moe.cuh"
 
 void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,
                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,

@@ -1072,7 +1072,7 @@ endif()
 
 # ---- core (GPU runtime) ---------------------------------------------
 basalt_mark_hip_sources(src/core/device.cu src/core/pinned.cu src/core/region_copy.cu)
-add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
+add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/krater_wait.cpp src/core/ram_load.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
                              src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
@@ -2715,7 +2715,7 @@ if(BUILD_TESTING)
     tests/program/batch_plan_test.cpp
     tests/program/media_cache_test.cpp)
   target_include_directories(program_header_tests PRIVATE src include)
-  target_link_libraries(program_header_tests PRIVATE warnings)
+  target_link_libraries(program_header_tests PRIVATE platform warnings)
   basalt_cpu_test(NAME program_header_tests COMMAND program_header_tests)
   # header-only kernel bit/rule tests (CPU)
   add_executable(kernels_header_tests
@@ -3145,6 +3145,20 @@ if(BASALT_BACKEND STREQUAL "CUDA" OR BASALT_BACKEND STREQUAL "HIP")
   target_link_libraries(exl3_gpu_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
   basalt_gpu_test(NAME exl3_gpu_parity COMMAND exl3_gpu_parity)
   set_tests_properties(exl3_gpu_parity PROPERTIES TIMEOUT 300)
+endif()
+if(BASALT_BACKEND STREQUAL "HIP")
+  add_executable(krater_wait_alias_test tests/core/krater_wait_alias_test.cpp)
+  target_include_directories(krater_wait_alias_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(krater_wait_alias_test PRIVATE core ${_gpu_runtime_target})
+  basalt_gpu_test(NAME krater_wait_alias_test COMMAND krater_wait_alias_test)
+  set_tests_properties(krater_wait_alias_test PROPERTIES TIMEOUT 60)
+  if(BASALT_MODEL_QWEN4EXP)
+    add_executable(krater_moe_parity tests/models/qwen4exp/kernels/krater_moe_parity.cpp)
+    target_include_directories(krater_moe_parity PRIVATE ${_gpu_include_directories})
+    target_link_libraries(krater_moe_parity PRIVATE model_qwen4exp_kernels kernels kernels_cpu ${_gpu_runtime_target})
+    basalt_gpu_test(NAME krater_moe_parity COMMAND krater_moe_parity)
+    set_tests_properties(krater_moe_parity PROPERTIES TIMEOUT 120)
+  endif()
 endif()
 if(BASALT_BACKEND STREQUAL "CUDA")
   if(BASALT_MODEL_QWEN4EXP)

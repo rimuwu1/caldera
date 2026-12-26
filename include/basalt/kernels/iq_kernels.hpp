@@ -107,6 +107,24 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups = 0);
+/// Krater (HIP gfx11/gfx12): the shared expert's int8 rows (each matrix followed by its row scales) and the routed NVFP4
+/// experts of a window of 1..8 rows in two launches together (krater_moe.cuh).  `g`: the shared gate's logits, `hq`:
+/// n_tok * n_ff / 32 q8_1 blocks of scratch, `gate`/`up`: n_tok * n_ff floats of scratch.  Both read x_q8_1.
+struct KraterShared {
+    const void *w_gate = nullptr, *w_up = nullptr, *w_down = nullptr;
+    float *gate = nullptr, *up = nullptr;
+    const float* g = nullptr;
+    void* hq = nullptr;
+    float* out = nullptr;
+    /// sum != null: also native_moe_combine_multi's result, sum[t] = parts[t][0..k) . weights[t] + out[t] (k experts a row)
+    const float* weights = nullptr;
+    float* sum = nullptr;
+    int n_tok = 0, n_embd = 0, n_ff = 0, k = 0;
+};
+bool krater_moe_ok(const NativeExpertLayout& L, const KraterShared& sh, int64_t cap_groups);
+void krater_moe(const NativeExpertLayout& L, const KraterShared& sh, const unsigned long long* grp_ptr,
+                const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                int64_t cap_groups, int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream);
 /// native_expert_grouped with the SwiGLU limited: gate capped above at `swiglu_limit`, up clamped to
 /// [-swiglu_limit, swiglu_limit] before the product.  Everything else is the same launches.
 void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,

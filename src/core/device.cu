@@ -1,6 +1,7 @@
 // src/core/device.cu - the CUDA side of the runtime core.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/krater_wait.hpp"
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/dynlib.hpp"
@@ -31,8 +32,21 @@ __global__ void poison_kernel(float* p, uint64_t n_floats) {
     if (i < n_floats) p[i] = __int_as_float(0x7fc00000);
 }
 
+__global__ void gpu_flag_kernel(unsigned* p, unsigned v) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    __threadfence_system();
+    *(volatile unsigned*) p = v;
+    __threadfence_system();
+#endif
+}
 
 }  // namespace
+
+void gpu_flag(unsigned* p, unsigned v, void* stream) {
+    gpu_flag_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(p, v);
+}
 
 namespace {
 std::atomic<int> g_plan_device{-1};   // plan_sms_device

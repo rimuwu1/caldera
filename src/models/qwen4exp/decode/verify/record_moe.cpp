@@ -119,6 +119,9 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                 PdlScope ps(pdl);
                 exl3_expert_grouped_v8_dev(f.n_embd, f.n_ff, v8_layer_descs, v_.ids_, P->ptr, P->start, P->counts,
                                            P->dst, P->tok, cap, cap, (const float*) gx, v_.hit_scratch_, parts_out, cs);
+            } else if (kr_sh.n_tok > 0) {
+                krater_moe(L, kr_sh, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
+                           v_.nat_xq_, v_.hit_scratch_, parts_out, cs);
             } else {
                 native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
                                       gx, v_.hit_scratch_, parts_out, cs);
@@ -132,6 +135,10 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         if (tty != 0) {
             PdlScope ps(pdl);   // after the plan's kernel; the tiles wait for their inputs (moe_tile.cu)
             tiles(p_ptr, p_start, p_counts, p_dst, p_tok, parts_out);
+        } else if (kr_sh.n_tok > 0) {
+            const auto& f = lay.fmt[(size_t) l];
+            krater_moe(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type), kr_sh,
+                       p_ptr, p_start, p_counts, p_dst, p_tok, cap, cap, v_.nat_xq_, v_.hit_scratch_, parts_out, cs);
         } else {
             grouped(p_ptr, p_start, p_counts, 0, parts_out);
         }
@@ -146,7 +153,11 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         }
         stamp(l, 19);
         if (tty != 0) tiles(p_ptr, p_start, p_counts, p_dst, p_tok, hit_out);
-        else grouped(p_ptr, p_start, p_counts, 0, hit_out);
+        else if (kr_sh.n_tok > 0) {
+            const auto& f = lay.fmt[(size_t) l];
+            krater_moe(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type), kr_sh,
+                       p_ptr, p_start, p_counts, p_dst, p_tok, cap, cap, v_.nat_xq_, v_.hit_scratch_, hit_out, cs);
+        } else grouped(p_ptr, p_start, p_counts, 0, hit_out);
         stamp(l, 20);
         if (v_.device_plan_) wait_flag_ge_or(v_.m_flagB_, ring, v_.skip_, cs);
         else wait_flag_ge(v_.m_flagB_, ring, cs);                 // the PCIe groups are planned
@@ -253,6 +264,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
                             sh_read ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+    } else if (kr_sh.n_tok > 0 && kr_sh.sum != nullptr) {   // krater_moe's down launch already formed v_.bo_
     } else if (n <= comb_columns(l + 1) && l + 1 < v_.le_ && !cvec().covers(l) && dec_hc && K <= 16) {
         // a narrow window: the next layer's first read forms it (flush_comb when that read does not apply it); a
         // wide window keeps the kernel, whose work the read would repeat per token

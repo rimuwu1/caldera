@@ -558,7 +558,41 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         } else {
             nsw.q8_1 = sh_fork ? v_.sh_xq_ : v_.xq_;
         }
-        {
+        kr_sh = {};
+#if defined(BASALT_BACKEND_HIP)
+        static const bool kr_on = [] {
+            const char* e = std::getenv("BASALT_KRATER_MOE");
+            return e != nullptr && std::atoi(e) != 0;   // opt-in until live T=8 265.6 -> 254.5 t/s gap is diagnosed
+        }();
+        if (kr_on && !sh_read && !sh_fork && sh_pair && v_.tile_type(l) == 0 && !v_.prof_on_ &&
+            (!dm || (!glue_on && v_.dm_->vram < 0 && !basalt::kernels::cpu::expert_layout().has_per_expert(l))) &&
+            wsg->native_type == kNativeI8Row && wsu->native_type == kNativeI8Row && wsd->native_type == kNativeI8Row &&
+            basalt::kernels::cpu::expert_layout().native) {
+            const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
+            if (f.gu_act != basalt::kernels::cpu::kNativeActF32) {
+                KraterShared ks;
+                ks.w_gate = wsg->native_data; ks.w_up = wsu->native_data; ks.w_down = wsd->native_data;
+                ks.gate = v_.sh_gate_; ks.up = v_.sh_up_; ks.g = v_.sh_g_;
+                ks.hq = v_.xq_;   // distinct from v_.nat_xq_ (the shared and routed experts run concurrently)
+                ks.out = v_.shared_;
+                ks.k = (int) K; ks.weights = v_.w_;
+                static const int kr_comb = [] {
+                    const char* e = std::getenv("BASALT_KRATER_COMB");
+                    return e == nullptr ? 3 : std::atoi(e);
+                }();
+                if (!dm && v_.ar_on() && n >= kr_comb && !cvec().covers(l)) ks.sum = v_.bo_;
+                ks.n_tok = n; ks.n_embd = (int) N; ks.n_ff = (int) g.n_ff;
+                if (krater_moe_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type),
+                                  ks, (int64_t) n * K)) {
+                    static std::atomic<bool> logged{false};
+                    if (!logged.exchange(true, std::memory_order_relaxed))
+                        basalt::log::info("basalt verify", "krater_moe ON (dm=%d ar=%d n=%d)", (int) dm, (int) v_.ar_on(), n);
+                    kr_sh = ks;
+                }
+            }
+        }
+#endif
+        if (kr_sh.n_tok == 0) {
         try {
             PdlScope psh(false);   // the side chain's kernels follow each other
             if (sh_read)
