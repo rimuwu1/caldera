@@ -374,10 +374,34 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
     // a lone slot as the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
     if (w.want > 0 && sl.sfx && lone_round) {
-        const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf);
-        const int m = sl.sfx->last_match();
-        if (m >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && k >= basalt::spec::SuffixDrafter::LONG_ORDER && bpolicy->lookup_rate(m) >= 0.90)
-            w.want = 0;
+        const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
+        const bool constrained = sl.guard != nullptr && sl.guard->on();
+        const bool wide_ok = (sp.greedy || sp.temperature <= 0.0f) && !constrained && sl.lp_top < 0 && sl.bias.empty();
+        if (w.from_sfx && w.match == -1 && a == T - 1 && wide_ok && text_tokenizer.loaded()) {
+            const int cap = std::min(63, std::max(s.max_window(), s.max_lookup_window()) - 1);
+            int sk = sl.sfx->propose_series(
+                (size_t) std::max<int64_t>(0, sl.produced), cap, sl.sbuf,
+                [this](int32_t id) { return token_bytes(id); },
+                [this](std::string_view sv) { return text_tokenizer.whole_id(sv); },
+                /*prompt_numbers=*/true);
+            if (!sk) {
+                sk = sl.sfx->propose_fields(
+                    (size_t) std::max<int64_t>(0, sl.produced), cap, sl.sbuf,
+                    [this](int32_t id) { return token_bytes(id); },
+                    [this](std::string_view sv, std::vector<int32_t>& ids) {
+                        return text_tokenizer.encode_proposal(sv, ids) &&
+                               std::all_of(ids.begin(), ids.end(),
+                                           [this](int32_t id) { return id >= 0 && id < n_vocab; });
+                    });
+            }
+            if (sk >= basalt::spec::SuffixDrafter::LONG_ORDER) w.want = 0;
+        }
+        if (w.want > 0) {
+            const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf);
+            const int m = sl.sfx->last_match();
+            if (m >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && k >= basalt::spec::SuffixDrafter::LONG_ORDER && bpolicy->lookup_rate(m) >= 0.90)
+                w.want = 0;
+        }
     }
     w.drafting = false;
     return true;
