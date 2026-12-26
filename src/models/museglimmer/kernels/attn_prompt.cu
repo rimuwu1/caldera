@@ -74,6 +74,16 @@ constexpr int kHipKLd = HD + 8;       // 136 halves, 16B-aligned
 constexpr int kHipVLd = kHipKeys + 8; // 40 halves, 16B-aligned
 constexpr size_t kHipSmemBytes = (size_t) (kHipKeys * kHipKLd + HD * kHipVLd) * 2; // 18,944 B
 
+__device__ __forceinline__ float hip_exp2(float x) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    float y;
+    asm("v_exp_f32 %0, %1" : "=v"(y) : "v"(x));
+    return y;
+#else
+    return exp2f(x);
+#endif
+}
+
 struct PromptArgsHip {
     const float* q;
     int64_t pos0;
@@ -308,14 +318,14 @@ __global__ void __launch_bounds__(WARPS * 32, MIN_BLK) attn_prompt_hip_kernel(co
         const bool active = mx != -INFINITY;
         if (!__any_sync(0xffffffffu, active)) continue;
         const float mn = active ? fmaxf(m, mx) : m;
-        const float corr = (!active || mn == -INFINITY) ? 1.f : exp2f(m - mn);
+        const float corr = (!active || mn == -INFINITY) ? 1.f : hip_exp2(m - mn);
         vf16 pf[kHipSub];
         float sum = 0.f;
 #pragma unroll
         for (int sb = 0; sb < kHipSub; ++sb) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const float pv = (!active || s[sb][i] == -INFINITY) ? 0.f : exp2f(s[sb][i] - mn);
+                const float pv = (!active || s[sb][i] == -INFINITY) ? 0.f : hip_exp2(s[sb][i] - mn);
                 sum += pv;
                 pf[sb][i] = static_cast<_Float16>(__float2half_rn(pv));
             }
@@ -333,7 +343,7 @@ __global__ void __launch_bounds__(WARPS * 32, MIN_BLK) attn_prompt_hip_kernel(co
                     for (int i = 0; i < 8; ++i) o[dt][i] *= corr;
             }
         }
-#pragma unroll
+#pragma unroll 1
         for (int sb = 0; sb < kHipSub; ++sb) {
 #pragma unroll
             for (int dt = 0; dt < KS; ++dt) {
@@ -483,11 +493,15 @@ __global__ void __launch_bounds__(WARPS * 32, MIN_BLK) attn_prompt_hip_kernel(co
             const float4 g0 = *reinterpret_cast<const float4*>(gt + d0);
             const float4 g1 = *reinterpret_cast<const float4*>(gt + d0 + 4);
             *reinterpret_cast<float4*>(out + d0) = make_float4(
-                o[dt][0] * inv * (1.f / (1.f + expf(-g0.x))), o[dt][1] * inv * (1.f / (1.f + expf(-g0.y))),
-                o[dt][2] * inv * (1.f / (1.f + expf(-g0.z))), o[dt][3] * inv * (1.f / (1.f + expf(-g0.w))));
+                o[dt][0] * inv * (1.f / (1.f + hip_exp2(-g0.x * kLog2e))),
+                o[dt][1] * inv * (1.f / (1.f + hip_exp2(-g0.y * kLog2e))),
+                o[dt][2] * inv * (1.f / (1.f + hip_exp2(-g0.z * kLog2e))),
+                o[dt][3] * inv * (1.f / (1.f + hip_exp2(-g0.w * kLog2e))));
             *reinterpret_cast<float4*>(out + d0 + 4) = make_float4(
-                o[dt][4] * inv * (1.f / (1.f + expf(-g1.x))), o[dt][5] * inv * (1.f / (1.f + expf(-g1.y))),
-                o[dt][6] * inv * (1.f / (1.f + expf(-g1.z))), o[dt][7] * inv * (1.f / (1.f + expf(-g1.w))));
+                o[dt][4] * inv * (1.f / (1.f + hip_exp2(-g1.x * kLog2e))),
+                o[dt][5] * inv * (1.f / (1.f + hip_exp2(-g1.y * kLog2e))),
+                o[dt][6] * inv * (1.f / (1.f + hip_exp2(-g1.z * kLog2e))),
+                o[dt][7] * inv * (1.f / (1.f + hip_exp2(-g1.w * kLog2e))));
         }
 #else
 #pragma unroll
@@ -534,7 +548,11 @@ void launch_hip(PromptArgsHip a, int rows, int G, cudaStream_t st) {
 
 template <int KF>
 void launch_hip_dispatch(PromptArgsHip a, int rows, int G, cudaStream_t st) {
-    // Wider 8-warp query tile on long global attention halves KV cache re-reads (same 18,944 B LDS, +13.1% at 121K).
+    // 16-warp global attention (kItems=1, 18,944 B LDS, 176 VGPRs, 1 blk/CU) halves KV re-reads vs 8 warps.
+    if (a.sh.window == 0 && rows >= 512) {
+        launch_hip<KF, 16, 1>(a, rows, G, st);
+        return;
+    }
     if (a.sh.window == 0 && rows >= 256) {
         launch_hip<KF, 8, 2>(a, rows, G, st);
         return;
