@@ -51,7 +51,6 @@ struct alignas(256) Control {
 static_assert(sizeof(QkChunk) == 8192 && sizeof(Control) == 2304, "packet sizes");
 
 __host__ __device__ constexpr int vector_index(int row, int col) { return row * S + (col ^ (row * 8)); }
-__host__ __device__ constexpr int square_index(int row, int col) { return row * CK + (col ^ (((row >> 1) & 3) * 4)); }
 // a 16 x 16 matrix in TF32 MMA A-fragment order: lane (row % 8, col % 8 / 2) holds, per 8 columns, (row, even col),
 // (row + 8, even col), (row, odd col), (row + 8, odd col) as one 16-byte word (ninfer's control_fragment_index)
 __host__ __device__ constexpr int fragment_index(int row, int col) {
@@ -145,7 +144,6 @@ template <int G> struct PrepareShared {
     float prefix[G][CK];
     float beta[G][CK];
     float lower[G][CK * CK];
-    float inv[G][CK * CK];   // (I + L)^-1, square layout
     float sumsq[NTH / 32][CK];   // the q (warps 0 .. 3) and k (4 .. 7) rows' squares, per warp
 };
 
@@ -184,11 +182,13 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
     }
     __syncthreads();
     {
-        const int w0 = tid < S ? 0 : 4;
+        const int w0 = tid < S ? 0 : 4, i = lane % CK;
+        const float norm = rsqrtf(sm.sumsq[w0][i] + sm.sumsq[w0 + 1][i] + sm.sumsq[w0 + 2][i] +
+                                  sm.sumsq[w0 + 3][i] + eps);
         __nv_bfloat16* dst = tid < S ? sm.qk.q : sm.qk.k;
 #pragma unroll
         for (int r = 0; r < CK; ++r) {
-            const float inv = rsqrtf(sm.sumsq[w0][r] + sm.sumsq[w0 + 1][r] + sm.sumsq[w0 + 2][r] + sm.sumsq[w0 + 3][r] + eps);
+            const float inv = __shfl_sync(0xffffffffu, norm, r);
             dst[vector_index(r, col)] = __float2bfloat16_rn(v[r] * inv);
         }
     }
@@ -297,38 +297,34 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
 #endif
     }
     __syncthreads();
-    // forward substitution for (I + L)^-1, warp j for value head j, one column per lane;
-    // warps G..7 stream the already-finished mqk/prefix/suffix/pad tail of Control in parallel (#4023).
+    // Each column of (I + L)^-1 depends only on its own earlier rows (#3718). Keep them in the lane
+    // and scale only the copy written to the recurrence's layout; warps G..7 stream the finished tail (#4023).
     constexpr int CW = (int) (sizeof(Control) / 16);
     constexpr int SW = (int) (sizeof(sm.control[0].solve) / 16);
     constexpr int TW = CW - SW;
-    if (warp < G) {
-        const int c = lane & 15;
-        const float* lower = sm.lower[warp];
-        float* solve = sm.inv[warp];
+    if (tid < G * CK) {
+        const int head = tid / CK, c = tid % CK;
+        const float* lower = sm.lower[head];
+        const float scale = sm.beta[head][c];
+        float column[CK];
 #pragma unroll
         for (int r = 0; r < CK; ++r) {
             float v = r == c ? 1.0f : 0.0f;
 #pragma unroll
-            for (int j = 0; j < r; ++j) v = fmaf(-lower[r * CK + j], solve[square_index(j, c)], v);
-            if (lane < 16) solve[square_index(r, c)] = v;
-            __syncwarp();
+            for (int j = 0; j < r; ++j) v = fmaf(-lower[r * CK + j], column[j], v);
+            column[r] = v;
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
+            sm.control[head].solve[r * CK + c] = v * scale;
+#else
+            sm.control[head].solve[fragment_index(r, c)] = v * scale;
+#endif
         }
-    } else {
+    } else if (warp >= G) {
         for (int e = tid - G * 32; e < G * TW; e += NTH - G * 32) {
             const int j = e / TW, w = SW + (e % TW);
             reinterpret_cast<uint4*>(ctl_out + (int64_t) (qh + j * HK) * chunks + chunk)[w] =
                 reinterpret_cast<const uint4*>(&sm.control[j])[w];
         }
-    }
-    __syncthreads();
-    for (int e = tid; e < G * CK * CK; e += NTH) {
-        const int j = e / (CK * CK), r = (e / CK) % CK, c = e % CK;
-#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
-        sm.control[j].solve[r * CK + c] = sm.inv[j][square_index(r, c)] * sm.beta[j][c];
-#else
-        sm.control[j].solve[fragment_index(r, c)] = sm.inv[j][square_index(r, c)] * sm.beta[j][c];
-#endif
     }
     __syncthreads();
     for (int e = tid; e < G * SW; e += NTH) {
