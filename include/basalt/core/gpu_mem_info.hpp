@@ -70,6 +70,11 @@ inline size_t integrated_free_bytes(size_t runtime_free, size_t total, uint64_t 
 ///
 /// An integrated GPU with a carve-out of its own, which the OS does not see, has its size in NVML: cudaMemGetInfo adds
 /// a shared segment of the OS's RAM to it and leaves out what the virtual memory API maps, so each figure is at most NVML's.
+/// Windows WDDM local-segment headroom from IDXGIAdapter3::QueryVideoMemoryInfo (Local.Budget - CurrentUsage),
+/// loaded dynamically from dxgi.dll so no extra link library is required. Inspired by Valinor (MIT).
+/// Returns false on non-Windows, when BASALT_DXGI_BUDGET=0, or if DXGI cannot report a valid budget.
+bool dxgi_local_budget_free(size_t total_hint, size_t& budget_free, size_t* budget_total_out = nullptr);
+
 inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
     const cudaError_t e = cudaMemGetInfo(free_bytes, total_bytes);
     if (e != cudaSuccess) return e;
@@ -80,6 +85,12 @@ inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
                 *free_bytes = std::min(nvml_free, *total_bytes);
             }
         }
+#if defined(_WIN32) && defined(BASALT_BACKEND_HIP)
+        size_t dxgi_free = 0, dxgi_budget = 0;
+        if (dxgi_local_budget_free(*total_bytes, dxgi_free, &dxgi_budget) && dxgi_budget > 0) {
+            *free_bytes = std::min(*free_bytes, dxgi_free);
+        }
+#endif
         return e;
     }
     size_t own_free = 0, own_total = 0;

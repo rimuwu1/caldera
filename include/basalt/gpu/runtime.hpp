@@ -485,6 +485,20 @@ __device__ __forceinline__ unsigned int __vsub4(unsigned int a, unsigned int b) 
 // ROCm HIP's *_sync warp primitives require a 64-bit mask (uint64_t), whereas CUDA code passes 32-bit 0xFFFFFFFFu.
 // Promote any integer mask to uint64_t so all Wave32 kernels work unchanged.
 namespace basalt_hip_warp {
+// Krater (gfx11/gfx12): HIP sends every shuffle through the LDS unit (ds_bpermute_b32). A xor shuffle whose distance
+// is known at compile time is a DPP move inside the ALU: row_xmask within 16 lanes, permlanex16 across them.
+#if (defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)) && !defined(BASALT_HIP_BPERMUTE)
+__device__ __forceinline__ uint32_t kr_xor_dpp(uint32_t v, int m) {
+    switch (m) {
+#define KR_X(M) case M: return __builtin_amdgcn_update_dpp(0u, v, 0x160 + M, 0xf, 0xf, true);
+        KR_X(1) KR_X(2) KR_X(3) KR_X(4) KR_X(5) KR_X(6) KR_X(7) KR_X(8)
+        KR_X(9) KR_X(10) KR_X(11) KR_X(12) KR_X(13) KR_X(14) KR_X(15)
+#undef KR_X
+        case 16: return __builtin_amdgcn_permlanex16(0u, v, 0x76543210u, 0xfedcba98u, false, true);
+        default: return v;
+    }
+}
+#endif
 template <typename T>
 __device__ __forceinline__ T shfl_sync(uint64_t mask, T var, int srcLane, int width = 32) {
     return ::__shfl_sync(mask, var, srcLane, width);
@@ -499,6 +513,14 @@ __device__ __forceinline__ T shfl_up_sync(uint64_t mask, T var, unsigned int del
 }
 template <typename T>
 __device__ __forceinline__ T shfl_xor_sync(uint64_t mask, T var, int laneMask, int width = 32) {
+#if (defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)) && !defined(BASALT_HIP_BPERMUTE)
+    if constexpr (sizeof(T) == 4 && __is_trivially_copyable(T)) {
+        if (__builtin_constant_p(laneMask) && laneMask >= 0 && laneMask <= 16 && width == 32 &&
+            (mask & 0xffffffffull) == 0xffffffffull) {
+            return __builtin_bit_cast(T, kr_xor_dpp(__builtin_bit_cast(uint32_t, var), laneMask));
+        }
+    }
+#endif
     return ::__shfl_xor_sync(mask, var, laneMask, width);
 }
 __device__ __forceinline__ uint64_t ballot_sync(uint64_t mask, int predicate) {

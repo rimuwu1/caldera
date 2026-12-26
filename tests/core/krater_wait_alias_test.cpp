@@ -1,4 +1,5 @@
 // tests/core/krater_wait_alias_test.cpp - tests for Windows HIP HostAlias guard and KraterWait mapped-memory spin wait.
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/krater_wait.hpp"
 #include "basalt/gpu/host_alias.hpp"
 #include "basalt/gpu/runtime.hpp"
@@ -133,6 +134,39 @@ int main() {
 
         ck(cudaFreeHost(mapped), "cudaFreeHost");
         ck(cudaStreamDestroy(s), "cudaStreamDestroy");
+    }
+
+    // 3. DXGI WDDM local-segment VRAM budget probe (Windows HIP).
+    {
+        size_t hip_free = 0, hip_total = 0;
+        ck(cudaMemGetInfo(&hip_free, &hip_total), "cudaMemGetInfo");
+        size_t g_free = 0, g_total = 0;
+        ck(basalt::core::gpu_mem_info(&g_free, &g_total), "gpu_mem_info");
+        size_t dxgi_free = 0, dxgi_budget = 0;
+        const bool ok = basalt::core::dxgi_local_budget_free(hip_total, dxgi_free, &dxgi_budget);
+        std::printf("DXGI: ok=%d hip_free=%.1f MiB hip_total=%.1f MiB dxgi_free=%.1f MiB dxgi_budget=%.1f MiB gpu_mem_info_free=%.1f MiB\n",
+                    (int) ok,
+                    hip_free / (1024.0 * 1024.0),
+                    hip_total / (1024.0 * 1024.0),
+                    dxgi_free / (1024.0 * 1024.0),
+                    dxgi_budget / (1024.0 * 1024.0),
+                    g_free / (1024.0 * 1024.0));
+#if defined(_WIN32) && defined(BASALT_BACKEND_HIP)
+        const char* dxgi_env = std::getenv("BASALT_DXGI_BUDGET");
+        const bool dxgi_enabled = (dxgi_env == nullptr || std::atoi(dxgi_env) != 0);
+        if (dxgi_enabled && !basalt::core::current_device_integrated()) {
+            if (!ok || dxgi_budget == 0) {
+                std::fprintf(stderr, "FAIL: DXGI local budget query returned ok=%d budget=%llu\n",
+                             (int) ok, (unsigned long long) dxgi_budget);
+                return 1;
+            }
+            if (g_free > dxgi_free) {
+                std::fprintf(stderr, "FAIL: gpu_mem_info free (%llu) exceeded DXGI budget free (%llu)\n",
+                             (unsigned long long) g_free, (unsigned long long) dxgi_free);
+                return 1;
+            }
+        }
+#endif
     }
 
     std::printf("PASS: krater_wait_alias_test\n");

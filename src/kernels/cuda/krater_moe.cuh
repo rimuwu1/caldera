@@ -178,7 +178,7 @@ __device__ __forceinline__ void kr_exact(int n, const F& f) {
 }
 
 template<int NC>
-__global__ void __launch_bounds__(256) krater_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void __launch_bounds__(256, 4) krater_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                         const int32_t* __restrict__ grp_start,
                                                         const int32_t* __restrict__ n_groups,
                                                         const int32_t* __restrict__ ent_tok,
@@ -262,7 +262,7 @@ __device__ __forceinline__ void kr_combine(const float* parts, const KrShared& S
 
 constexpr int kKrDownRows = 4;   // shared expert down rows per warp (n_ff 512: one 16B load per lane per row)
 template<int NC>
-__global__ void __launch_bounds__(256) krater_down_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void __launch_bounds__(256, 4) krater_down_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                           const int32_t* __restrict__ grp_start,
                                                           const int32_t* __restrict__ n_groups,
                                                           const int32_t* __restrict__ ent_dst,
