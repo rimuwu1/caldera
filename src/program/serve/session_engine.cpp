@@ -6,6 +6,7 @@
 #include "media_cache.hpp"
 #include "prompt_parts.hpp"
 #include "prompt_window.hpp"
+#include "sfx_sync_task.hpp"
 #include "decode_loop.hpp"
 #include "basalt_version.h"
 #include "basalt/core/checkpoint_transfer.hpp"
@@ -1338,7 +1339,7 @@ public:
         drafts_.assign((size_t) max_window(), 0);
         conf_.assign((size_t) max_window(), 0.0f);
         sbuf_.assign((size_t) max_window(), 0);
-        if (rt_.sfx && (!in_slot || solo_req))
+        if (rt_.sfx && (!in_slot || solo_req) && !sfx_sync_.consume_synced(ids32.size()))
             rt_.sfx->sync(ids32.data(), ids32.size());
     }
     void decode_stats_begin() {
@@ -1629,6 +1630,16 @@ private:
         rt_.finish_park_prefault(true);
         return flow;
     }
+    void prompt_sfx_begin() override {
+        const bool eligible = rt_.sfx && (!in_slot || solo_req) && max_new > 0 &&
+                              n - read_from >= 1024 && !ids32.empty();
+        const int32_t* const data = ids32.data();
+        const size_t count = ids32.size();
+        sfx_sync_.start(eligible, [this, data, count]() {
+            rt_.sfx->sync(data, count);
+        });
+    }
+    void prompt_sfx_end() override { sfx_sync_.finish(ids32.size()); }
     Flow complete_begin() override;
     Flow make_room() override {
         const int64_t kv_need = std::max<int64_t>(n, incoming ? (int64_t) incoming->live.ids.size() : 0);
@@ -1755,6 +1766,7 @@ private:
     bool refused_ = false;   // the last window was refused (Status::Refused): the request ends, the engine serves on
     size_t next_block_ = 0;
     double live_ms_ = -1e9;
+    SfxSyncTask sfx_sync_{};
 };
 
 Flow SessionRuntime::run_request() {

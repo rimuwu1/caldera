@@ -94,11 +94,18 @@ Flow Request::read_prompt() {
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
-    for (const int64_t to : {root_at, media_prefix_at, media_at, turn_at, n - 1}) {
-        if (to <= at) continue;
-        const Flow flow = read_to(to);
-        if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
-        if (flow != Flow::proceed) return flow;
+    {
+        struct SfxSyncGuard {
+            Request& self;
+            explicit SfxSyncGuard(Request& r) : self(r) { self.prompt_sfx_begin(); }
+            ~SfxSyncGuard() { self.prompt_sfx_end(); }
+        } sfx_guard{*this};
+        for (const int64_t to : {root_at, media_prefix_at, media_at, turn_at, n - 1}) {
+            if (to <= at) continue;
+            const Flow flow = read_to(to);
+            if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
+            if (flow != Flow::proceed) return flow;
+        }
     }
     if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
