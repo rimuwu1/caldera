@@ -81,7 +81,11 @@ void carve_prompt(Carve& c, StqPromptScratch& s, int rows, int64_t max_e, int64_
 // dynamic policy resolves the rate and decode parameters per matrix (m = 0: w0, m = 1: w1) of a dual launch.
 template<int N>
 struct StaticDecodePolicy {
+#if defined(BASALT_HIP_GFX12)
+    using LW = StaticPairWin<N, false>;
+#else
     using LW = StaticPairWin<N>;
+#endif
     static constexpr bool kStatic = true;
     static constexpr int kN = N;
     static __device__ __forceinline__ LW make(int lane, int) { return LW(lane); }
@@ -94,7 +98,11 @@ struct StaticDecodePolicy {
 
 template<int KIND>
 struct DynDecodePolicy {
+#if defined(BASALT_HIP_GFX12)
+    using LW = DynPairWin<KIND, false>;
+#else
     using LW = DynPairWin<KIND>;
+#endif
     static constexpr bool kStatic = false;
     static constexpr int kN = 0;
     static __device__ __forceinline__ LW make(int lane, int n) { return LW(lane, n); }

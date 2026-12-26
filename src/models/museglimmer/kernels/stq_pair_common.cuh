@@ -53,6 +53,7 @@ __host__ __device__ constexpr uint32_t pair_mask1_rot3(const PairRow& p) {
 }
 __host__ __device__ constexpr int pair_step_end(int n, int t) { return ((t + 1) * n) >> 4; }
 
+template<bool SCALE = true>
 __device__ __forceinline__ uint32_t pair_bits_rot3(uint32_t cw, uint32_t mult, uint32_t mask0, uint32_t mask1_rot3) {
     const uint32_t product = cw * mult;
     const uint32_t h0 = product & mask0;
@@ -60,6 +61,7 @@ __device__ __forceinline__ uint32_t pair_bits_rot3(uint32_t cw, uint32_t mult, u
     const uint32_t lo = __byte_perm(h0, h1, 0x5410);
     const uint32_t hi = __byte_perm(h0, h1, 0x7632);
     const __half2 sum = __hadd2(*(const __half2*) &lo, *(const __half2*) &hi);
+    if constexpr (!SCALE) return *(const uint32_t*) &sum;
     const __half2 scale = __halves2half2(__ushort_as_half(0x6c00u), __ushort_as_half(0x6c00u));
     const __half2 w = __hmul2(sum, scale);
     return *(const uint32_t*) &w;
@@ -128,7 +130,7 @@ __device__ __forceinline__ void cp_async_wait() {
 }
 
 // Compile-time PAIR1 bit-window extractor for hot rates (n = 40, 48, 56, 64).
-template<int N>
+template<int N, bool SCALE = true>
 struct StaticPairWin {
     static constexpr int W = N >> 1;
     static constexpr int kind = (pair_step_end(N, 7) - pair_step_end(N, 1) + 16 <= 32) ? 1 : 2;
@@ -170,15 +172,15 @@ struct StaticPairWin {
             st5 = ext16(v1, pair_step_end(N, 7) - pair_step_end(N, 5));
             st7 = v1 & 0xffffu;
         }
-        a[0] = pair_bits_rot3(st1, p.mult, p.mask0, m1);
-        a[1] = pair_bits_rot3(st5, p.mult, p.mask0, m1);
-        a[2] = pair_bits_rot3(st3, p.mult, p.mask0, m1);
-        a[3] = pair_bits_rot3(st7, p.mult, p.mask0, m1);
+        a[0] = pair_bits_rot3<SCALE>(st1, p.mult, p.mask0, m1);
+        a[1] = pair_bits_rot3<SCALE>(st5, p.mult, p.mask0, m1);
+        a[2] = pair_bits_rot3<SCALE>(st3, p.mult, p.mask0, m1);
+        a[3] = pair_bits_rot3<SCALE>(st7, p.mult, p.mask0, m1);
     }
 };
 
 // Runtime PAIR1 bit-window extractor covering all 21 even rates: KIND = 1 for n <= 42, KIND = 2 for n >= 44.
-template<int KIND>
+template<int KIND, bool SCALE = true>
 struct DynPairWin {
     static constexpr int NW = KIND == 1 ? 2 : 4;
     int idx[NW];
@@ -215,17 +217,17 @@ struct DynPairWin {
                                          uint32_t (&a)[4]) const {
         if constexpr (KIND == 1) {
             const uint32_t v = __funnelshift_r(w[0], w[1], sh[0]);
-            a[0] = pair_bits_rot3((v >> d[0]) & 0xffffu, mult, mask0, mask1);
-            a[1] = pair_bits_rot3((v >> d[2]) & 0xffffu, mult, mask0, mask1);
-            a[2] = pair_bits_rot3((v >> d[1]) & 0xffffu, mult, mask0, mask1);
-            a[3] = pair_bits_rot3(v & 0xffffu, mult, mask0, mask1);
+            a[0] = pair_bits_rot3<SCALE>((v >> d[0]) & 0xffffu, mult, mask0, mask1);
+            a[1] = pair_bits_rot3<SCALE>((v >> d[2]) & 0xffffu, mult, mask0, mask1);
+            a[2] = pair_bits_rot3<SCALE>((v >> d[1]) & 0xffffu, mult, mask0, mask1);
+            a[3] = pair_bits_rot3<SCALE>(v & 0xffffu, mult, mask0, mask1);
         } else {
             const uint32_t v0 = __funnelshift_r(w[0], w[1], sh[0]);
             const uint32_t v1 = __funnelshift_r(w[2], w[3], sh[1]);
-            a[0] = pair_bits_rot3((v0 >> d[0]) & 0xffffu, mult, mask0, mask1);
-            a[1] = pair_bits_rot3((v1 >> d[1]) & 0xffffu, mult, mask0, mask1);
-            a[2] = pair_bits_rot3(v0 & 0xffffu, mult, mask0, mask1);
-            a[3] = pair_bits_rot3(v1 & 0xffffu, mult, mask0, mask1);
+            a[0] = pair_bits_rot3<SCALE>((v0 >> d[0]) & 0xffffu, mult, mask0, mask1);
+            a[1] = pair_bits_rot3<SCALE>((v1 >> d[1]) & 0xffffu, mult, mask0, mask1);
+            a[2] = pair_bits_rot3<SCALE>(v0 & 0xffffu, mult, mask0, mask1);
+            a[3] = pair_bits_rot3<SCALE>(v1 & 0xffffu, mult, mask0, mask1);
         }
     }
 };
@@ -365,6 +367,8 @@ __device__ __forceinline__ void fold_wmma_gfx12(float (&rh0)[8], float (&rh1)[8]
                                                 const basalt::gpu::wmma_v8f32& dh0,
                                                 const basalt::gpu::wmma_v8f32& dh1,
                                                 float s) {
+    // Decode skips the per-weight 0x6c00 (2^12) FP16 multiply on gfx12 and folds it here in FP32 (exact).
+    s *= 4096.0f;
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
         rh0[r] = fmaf(dh0[r], s, rh0[r]);
